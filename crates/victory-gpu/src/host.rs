@@ -866,6 +866,107 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    /// A guard page in title memory fails the plain copy like an unreadable page, and stays a
+    /// guard page: the fault that reported it cleared the flag.
+    #[test]
+    fn read_into_fails_on_a_guard_page_and_keeps_it_guarded() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: two fresh pages; the second is made a guard page.
+        unsafe {
+            let src = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!src.is_null());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(src.add(PAGE).cast(), PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            assert!(!super::read_into(src, &mut vec![0u8; 2 * PAGE]));
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(VirtualQuery(src.add(PAGE).cast(), &mut info, size_of_val(&info)), 0);
+            assert_ne!(info.Protect & PAGE_GUARD, 0, "the guard flag was consumed");
+            VirtualFree(src.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// A store of the plain copy into a guard page fails the copy, and the page stays a guard page.
+    #[test]
+    fn write_alias_fails_on_a_guard_page_and_keeps_it_guarded() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: two fresh pages; the second is made a guard page.
+        unsafe {
+            let dst = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!dst.is_null());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(dst.add(PAGE).cast(), PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let src = vec![0x5au8; 2 * PAGE];
+            assert!(!super::write_alias(dst, src.as_ptr(), src.len()));
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(VirtualQuery(dst.add(PAGE).cast(), &mut info, size_of_val(&info)), 0);
+            assert_ne!(info.Protect & PAGE_GUARD, 0, "the guard flag was consumed");
+            VirtualFree(dst.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// Title pages that are unmapped or read-only are skipped, the rest is written, and the bytes
+    /// written mark the write watch. Ported from klbf-lab 858ebd5; run with and without
+    /// `VICTORY_DIRECT_COPY=1`, which writes the same bytes in place.
+    #[test]
+    fn write_mapped_skips_unmapped_and_readonly_pages_and_marks_write_watch() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4096;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const N: usize = 4 * PAGE;
+        // SAFETY: private test allocations freed before returning.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), N, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            // Page 0: writable, Page 1: PAGE_NOACCESS (reserved), Page 2: READONLY, Page 3: writable.
+            assert_eq!(VirtualAlloc(base.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            let p2 = base.add(2 * PAGE);
+            assert_eq!(VirtualAlloc(p2.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), p2.cast());
+            p2.write_bytes(0x5a, PAGE);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p2.cast(), PAGE, PAGE_READONLY, &mut old), 0);
+            let p3 = base.add(3 * PAGE);
+            assert_eq!(VirtualAlloc(p3.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), p3.cast());
+
+            let src = vec![0xa3u8; N];
+            super::write_mapped(base, src.as_ptr(), N);
+            assert!(std::slice::from_raw_parts(base, PAGE).iter().all(|&b| b == 0xa3));
+            assert!(std::slice::from_raw_parts(p2, PAGE).iter().all(|&b| b == 0x5a));
+            assert!(std::slice::from_raw_parts(p3, PAGE).iter().all(|&b| b == 0xa3));
+            assert!(!super::read_into(base, &mut vec![0u8; N]));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+
+            let ww = VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!ww.is_null());
+            assert_eq!(ResetWriteWatch(ww.cast(), 2 * PAGE), 0);
+            let payload = vec![0x42u8; PAGE];
+            super::write_mapped(ww.add(PAGE), payload.as_ptr(), PAGE);
+            let mut dirty = [std::ptr::null_mut(); 4];
+            let mut count = dirty.len();
+            let mut granularity = 0;
+            assert_eq!(
+                GetWriteWatch(0, ww.cast(), 2 * PAGE, dirty.as_mut_ptr(), &mut count, &mut granularity),
+                0
+            );
+            assert_eq!(count, 1);
+            assert_eq!(dirty[0] as usize, ww.add(PAGE) as usize);
+            assert_ne!(VirtualFree(ww.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
 }
 
 /// A host command list and its allocator, always used together.
@@ -7721,8 +7822,8 @@ fn fast_copy(src: *const u8, dst: *mut u8, len: usize) -> bool {
     plain_copy(src, dst, len, src as usize)
 }
 
-/// (Neptune) Host bytes written into title memory through a view of our own of the same
-/// physical pages (`crate::inplace::host_alias`): the plain copy, ended by the handler if a
+/// (Neptune) Host bytes written into title memory, at `dst` or through a view of our own of the
+/// same physical pages (`crate::inplace::host_alias`): the plain copy, ended by the handler if a
 /// page of the destination is not there. `true` when all of it was written.
 pub(crate) fn write_alias(dst: *mut u8, src: *const u8, len: usize) -> bool {
     len > 0 && plain_copy(src, dst, len, dst as usize)
@@ -7742,6 +7843,7 @@ fn plain_copy(src: *const u8, dst: *mut u8, len: usize, watched: usize) -> bool 
         // 0b0074e); unhandled they crash the title.
         const GUARD_PAGE: i32 = 0x8000_0001_u32 as i32;
         const IN_PAGE_ERROR: i32 = 0xC000_0006_u32 as i32;
+        const WRITE: usize = 1;
         // SAFETY: the system's own record and context of the faulting thread.
         unsafe {
             let record = &*(*info).ExceptionRecord;
@@ -7750,18 +7852,20 @@ fn plain_copy(src: *const u8, dst: *mut u8, len: usize, watched: usize) -> bool 
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let at = record.ExceptionInformation[1];
-            let ours = FAST_COPY.with(|copy| {
-                let (from, to, _) = copy.get();
-                let (from_too, to_too) = FAST_COPY_TOO.with(std::cell::Cell::get);
-                let hit = to != 0 && ((at >= from && at < to) || (at >= from_too && at < to_too));
-                if hit {
-                    copy.set((from, to, true));
-                }
-                hit
-            });
-            if !ours {
+            let (from, to, _) = FAST_COPY.with(std::cell::Cell::get);
+            let (from_too, to_too) = FAST_COPY_TOO.with(std::cell::Cell::get);
+            let hit = to != 0 && ((at >= from && at < to) || (at >= from_too && at < to_too));
+            if !hit {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
+            // A store into a block the guards hold: the block opens, and the store runs again.
+            if code == ACCESS_VIOLATION
+                && record.ExceptionInformation[0] == WRITE
+                && crate::watch::handle_write_fault(at)
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            FAST_COPY.with(|copy| copy.set((from, to, true)));
             if code == GUARD_PAGE {
                 // The fault spent the page's one-shot guard (a stack's or the title's own).
                 let page = at & !4095;
@@ -7833,14 +7937,27 @@ fn direct_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
 }
 
+/// (Neptune) `VICTORY_DIRECT_COPY=1`: copy-back writes go in place ([`write_alias`]), as the
+/// reads do. Under Wine the kernel's write goes through wineserver, a cost of its own per piece.
+fn direct_copy_writes() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_DIRECT_COPY").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let direct = direct_writes();
+    let in_place = direct_copy_writes();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
+        if in_place && write_alias(at as *mut u8, from, n) {
+            return true;
+        }
         let mut done = 0;
         if direct {
             // SAFETY: as below; the kernel checks the destination and

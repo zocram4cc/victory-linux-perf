@@ -1920,6 +1920,38 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
+/// Whether a store that faulted at `at` can run again: the block there is ours and was opened
+/// now, or it is writable already. `false`: the fault is not ours to handle.
+pub(crate) fn handle_write_fault(at: usize) -> bool {
+    // Held across both checks: another thread may have opened the block
+    // since this one faulted, and a copy may have guarded it again since
+    // (then it is ours again, not read-only for some other reason).
+    let mut g = guards();
+    // (Neptune) `VICTORY_GUARD_OPEN_AHEAD=<blocks>` (1): the guarded blocks that follow
+    // the one written are opened with it, so that a run of writes through a buffer is
+    // one fault and not one for every 64 KiB (each of them takes this lock, and the
+    // recording threads stood a tenth of their working time waiting for it).
+    static AHEAD: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_GUARD_OPEN_AHEAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
+    });
+    let ahead = *AHEAD;
+    let block = at / BLOCK * BLOCK;
+    if open(&mut g, at, at + 1) {
+        if ahead > 1 {
+            open(&mut g, block + BLOCK, block + ahead * BLOCK);
+        }
+        count(0, 1);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+        return true;
+    }
+    writable(at)
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 fn install() {
@@ -1938,30 +1970,7 @@ fn install() {
         {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let at = r.ExceptionInformation[1];
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
-        // (Neptune) `VICTORY_GUARD_OPEN_AHEAD=<blocks>` (1): the guarded blocks that follow
-        // the one written are opened with it, so that a run of writes through a buffer is
-        // one fault and not one for every 64 KiB (each of them takes this lock, and the
-        // recording threads stood a tenth of their working time waiting for it).
-        static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let ahead = *AHEAD.get_or_init(|| {
-            std::env::var("VICTORY_GUARD_OPEN_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 64)
-        });
-        let block = at / BLOCK * BLOCK;
-        if open(&mut g, at, at + 1) {
-            if ahead > 1 {
-                open(&mut g, block + BLOCK, block + ahead * BLOCK);
-            }
-            count(0, 1);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        if writable(at) {
+        if handle_write_fault(r.ExceptionInformation[1]) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -2093,6 +2102,46 @@ mod tests {
                     Value: view as *mut _,
                 },
             )
+        };
+        title_memory_remapped(view, 2 * BLOCK);
+    }
+
+    /// A store of the plain copy into a guarded view block (read-only by the guards) faults
+    /// into the guards, which open the block, and runs again: it lands with no `writing` first.
+    #[test]
+    fn write_alias_stores_into_a_guarded_block_after_opening() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
+        let host = b"from the host";
+        assert!(
+            crate::host::write_alias((view + 100) as *mut u8, host.as_ptr(), host.len()),
+            "a store into a guarded block faults into the guards, which open it"
+        );
+        // SAFETY: the bytes just written, in our view.
+        let landed = unsafe { std::slice::from_raw_parts((view + 100) as *const u8, host.len()) };
+        assert_eq!(landed, host);
+        // SAFETY: our view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: view as *mut _,
+            })
         };
         title_memory_remapped(view, 2 * BLOCK);
     }
