@@ -829,6 +829,35 @@ fn merge_race_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_RACE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the copy-back writes only the runs of bytes that changed, and
+/// how close two runs must be to be one (`VICTORY_COPYBACK_RUNS`; off unless
+/// set): [`Shadow::card_merge`], [`Shadow::card_merge_relay`]. `1` joins runs
+/// over gaps of [`RUN_GAP`] equal bytes; another number is the gap (at most
+/// 4096). A piece with more than [`RUN_CAP`] clusters of changes is written whole.
+fn copyback_runs() -> Option<usize> {
+    static GAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let n: usize = std::env::var("VICTORY_COPYBACK_RUNS").ok()?.trim().parse().ok()?;
+        match n {
+            0 => None,
+            1 => Some(RUN_GAP),
+            n => Some(n.min(4096)),
+        }
+    })
+}
+
+/// Equal bytes that two runs of the copy-back may have between them and still
+/// be one run (see [`copyback_runs`]). Warm, a run costs about 22 ns to write
+/// and a byte about 0.02 ns, so a join pays for gaps of about a thousand
+/// bytes; this leaves a margin for store costs on the rig.
+const RUN_GAP: usize = 256;
+
+/// The clusters of changed bytes a stretch may have and still be written as
+/// runs ([`Runs`]): more, and the stretch is written whole, as it is with the
+/// switch off. Finding a cluster costs a few tens of ns, so this bounds the
+/// search per stretch.
+const RUN_CAP: usize = 64;
+
 /// [`merge_race`]'s sums. Of frame `frame`, and in `total` since the
 /// start: stretches written back, their bytes, title bytes put back to
 /// older values, bytes the title and the card both changed, stretches with
@@ -1229,6 +1258,168 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .map(|i| chunk * DIFF_CHUNK + i)
 }
 
+/// Eight bytes of `a` at `i`, as a little-endian word.
+#[inline]
+fn word(a: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(a[i..i + 8].try_into().unwrap())
+}
+
+/// Whether the 32 bytes `a` and `b` hold are equal: the four words'
+/// differences, or'ed (inline, with no call per chunk).
+#[inline]
+fn same32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let w = |i: usize| {
+        u64::from_le_bytes(a[i..i + 8].try_into().unwrap()) ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+    };
+    (w(0) | w(8) | w(16) | w(24)) == 0
+}
+
+/// Whether a byte of `x` is zero.
+#[inline]
+fn has_zero_byte(x: u64) -> bool {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+}
+
+/// Where `a` and `b` first differ, 32 bytes at a time: an equal chunk is
+/// passed over whole, the chunk that differs is searched byte by byte.
+fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    let (ca, _) = a[..n].as_chunks::<32>();
+    let (cb, _) = b[..n].as_chunks::<32>();
+    match ca.iter().zip(cb).position(|(x, y)| !same32(x, y)) {
+        Some(i) => (i * 32..i * 32 + 32).find(|&k| a[k] != b[k]),
+        None => (ca.len() * 32..n).find(|&k| a[k] != b[k]),
+    }
+}
+
+/// Where `a` and `b` are first equal, eight bytes at a time.
+fn first_same(a: &[u8], b: &[u8]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n && !has_zero_byte(word(a, i) ^ word(b, i)) {
+        i += 8;
+    }
+    (i..n).find(|&k| a[k] == b[k])
+}
+
+/// Where `a` and `b` last differ, 32 bytes at a time.
+fn last_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    let (ca, _) = a[..n].as_chunks::<32>();
+    let (cb, _) = b[..n].as_chunks::<32>();
+    if let Some(k) = (ca.len() * 32..n).rev().find(|&k| a[k] != b[k]) {
+        return Some(k);
+    }
+    let i = ca.iter().zip(cb).rposition(|(x, y)| !same32(x, y))?;
+    (i * 32..i * 32 + 32).rev().find(|&k| a[k] != b[k])
+}
+
+/// The budget of [`next_run`] ran out: more clusters of differing bytes than
+/// it was given.
+struct Spent;
+
+/// Takes one cluster from `budget`.
+fn spend(budget: &mut usize) -> Result<(), Spent> {
+    *budget = budget.checked_sub(1).ok_or(Spent)?;
+    Ok(())
+}
+
+/// The first run at or after `from` of bytes where `a` and `b` differ, as
+/// (start, end): a run is the bytes from `start` to `end`, and it runs on
+/// over at most `gap` equal bytes to the next cluster of differing bytes.
+/// Every cluster the run takes in is spent from `budget`; a run covers at
+/// most `room` bytes (one at least), and a longer one is cut there.
+fn next_run(
+    a: &[u8],
+    b: &[u8],
+    from: usize,
+    gap: usize,
+    room: usize,
+    budget: &mut usize,
+) -> Result<Option<(usize, usize)>, Spent> {
+    let n = a.len().min(b.len());
+    if from >= n {
+        return Ok(None);
+    }
+    let Some(k) = first_diff(&a[from..n], &b[from..n]) else {
+        return Ok(None);
+    };
+    let start = from + k;
+    let n = n.min(start.saturating_add(room.max(1)));
+    spend(budget)?;
+    let mut end = start + 1;
+    loop {
+        // Differing bytes run on to an equal one, or to the end.
+        end += first_same(&a[end..n], &b[end..n]).unwrap_or(n - end);
+        match first_diff(&a[end..n], &b[end..n]) {
+            Some(k) if k <= gap => {
+                spend(budget)?;
+                end += k + 1;
+            }
+            _ => return Ok(Some((start, end))),
+        }
+    }
+}
+
+/// The runs [`Runs::collect`] finds, and what it may spend on finding them:
+/// `budget` clusters of differing bytes ([`next_run`]), and `limit` bytes
+/// covered by runs. A stretch with more clusters than that, or with more than
+/// its limit in runs, is written whole: the search would then cost more than
+/// the bytes it saves.
+struct Runs {
+    found: [(usize, usize); RUN_CAP],
+    count: usize,
+    budget: usize,
+    covered: usize,
+    limit: usize,
+}
+
+impl Runs {
+    /// Nothing found yet; the runs may cover at most `limit` bytes.
+    fn new(limit: usize) -> Runs {
+        Runs {
+            found: [(0, 0); RUN_CAP],
+            count: 0,
+            budget: RUN_CAP,
+            covered: 0,
+            limit,
+        }
+    }
+
+    /// The runs found so far, in order.
+    fn list(&self) -> &[(usize, usize)] {
+        &self.found[..self.count]
+    }
+
+    /// Adds the runs of [`next_run`] over `a` and `b`, shifted by `base`.
+    /// False if the budget, the room or the limit runs out first.
+    fn collect(&mut self, a: &[u8], b: &[u8], base: usize, gap: usize) -> bool {
+        let mut from = 0;
+        loop {
+            match next_run(
+                a,
+                b,
+                from,
+                gap,
+                (self.limit - self.covered).saturating_add(1),
+                &mut self.budget,
+            ) {
+                Ok(None) => return true,
+                Ok(Some((x, y))) => {
+                    self.covered += y - x;
+                    if self.count == RUN_CAP || self.covered > self.limit {
+                        return false;
+                    }
+                    self.found[self.count] = (base + x, base + y);
+                    self.count += 1;
+                    from = y;
+                }
+                Err(Spent) => return false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod difference_tests {
     use super::{first_difference, last_difference};
@@ -1267,6 +1458,99 @@ mod difference_tests {
         b[64] = 1;
         assert_eq!(first_difference(&b, &a), Some(32));
         assert_eq!(last_difference(&a, &b), Some(64));
+    }
+}
+
+/// The eight-byte scans and the runs agree with a byte-by-byte search.
+#[cfg(test)]
+mod run_scan_tests {
+    use super::{RUN_CAP, Runs, first_diff, last_diff, next_run};
+
+    /// The runs of differing bytes, joined over `gap` equal bytes or fewer,
+    /// found byte by byte.
+    fn runs_bytewise(a: &[u8], b: &[u8], gap: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in (0..a.len().min(b.len())).filter(|&i| a[i] != b[i]) {
+            match runs.last_mut() {
+                Some(last) if i - last.1 <= gap => last.1 = i + 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn eight_byte_scans_agree_with_bytes() {
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..3000 {
+            let len = (next() % 300) as usize;
+            let a: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut b = a.clone();
+            match trial % 4 {
+                0 => {}
+                1 => {
+                    let s = (next() % (len as u64 + 1)) as usize;
+                    let e = (s + (next() % 40) as usize).min(len);
+                    for x in &mut b[s..e] {
+                        *x ^= 0x5a;
+                    }
+                }
+                2 => {
+                    for x in &mut b {
+                        if next() % 32 == 0 {
+                            *x ^= 1;
+                        }
+                    }
+                }
+                _ => {
+                    for x in &mut b {
+                        if next() % 2 == 0 {
+                            *x ^= 0x80;
+                        }
+                    }
+                }
+            }
+            let first = a.iter().zip(&b).position(|(x, y)| x != y);
+            let last = a.iter().zip(&b).rposition(|(x, y)| x != y);
+            assert_eq!(first_diff(&a, &b), first, "trial {trial}: first");
+            assert_eq!(last_diff(&a, &b), last, "trial {trial}: last");
+            for gap in [0, 1, 3, 8, 64] {
+                let (mut runs, mut from, mut budget) = (Vec::new(), 0, usize::MAX);
+                while let Ok(Some((s, e))) = next_run(&a, &b, from, gap, usize::MAX, &mut budget) {
+                    runs.push((s, e));
+                    from = e;
+                }
+                assert_eq!(runs, runs_bytewise(&a, &b, gap), "trial {trial}, gap {gap}");
+            }
+            // A stretch's runs are found while its clusters fit the budget, which
+            // is `RUN_CAP`: `Runs` gives up exactly one cluster past that.
+            let clusters = (0..len)
+                .filter(|&i| a[i] != b[i] && (i == 0 || a[i - 1] == b[i - 1]))
+                .count();
+            let mut found = Runs::new(usize::MAX);
+            let fits = clusters <= RUN_CAP;
+            assert_eq!(found.collect(&a, &b, 0, 8), fits, "trial {trial}: {clusters} clusters");
+            if fits {
+                assert_eq!(
+                    found.list(),
+                    &runs_bytewise(&a, &b, 8)[..],
+                    "trial {trial}: collected runs"
+                );
+            }
+            if (1..=RUN_CAP).contains(&clusters) {
+                let mut short = Runs {
+                    budget: clusters - 1,
+                    ..Runs::new(usize::MAX)
+                };
+                assert!(!short.collect(&a, &b, 0, 8), "trial {trial}: one cluster short");
+            }
+        }
     }
 }
 
@@ -3444,6 +3728,16 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        if let Some(gap) = copyback_runs() {
+            self.card_merge_runs(at, gpu, title, gap)
+        } else {
+            self.card_merge_span(at, gpu, title)
+        }
+    }
+
+    /// [`Shadow::card_merge`] as it was: the whole first..last stretch goes
+    /// into title memory.
+    fn card_merge_span(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -3491,6 +3785,61 @@ impl Shadow {
         written
     }
 
+    /// [`Shadow::card_merge_span`] that writes only the runs of bytes that
+    /// changed (runs `gap` equal bytes or fewer apart are one run: see [`Runs`]). The CPU's
+    /// side and title memory end as the span way leaves them: the card's byte
+    /// where it is not what it was before the submission, else the title's.
+    /// More than [`RUN_CAP`] clusters of changes, or more than a quarter of the
+    /// stretch in runs: the whole stretch is written, as the span way writes it.
+    fn card_merge_runs(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>, gap: usize) -> usize {
+        let start = self.start as usize;
+        if self.card.is_none() || at + gpu.len() > self.len as usize {
+            return 0;
+        }
+        // SAFETY: inside the mapping (checked above); only the submitting
+        // thread writes it.
+        let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let Some(first) = first_diff(gpu, old) else {
+            return 0;
+        };
+        let last = last_diff(gpu, old).unwrap_or(first);
+        let (at, n) = (at + first, last + 1 - first);
+        let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
+        title.clear();
+        title.resize(n, 0);
+        let mut written = 0;
+        if crate::host::read_into((start + at) as *const u8, title) {
+            // The stretch as read: what the card did not change is the
+            // title's, and may have been written again since.
+            let as_read = merge_race_on().then(|| title.clone());
+            for ((t, g), o) in title.iter().zip(gpu).zip(old.iter_mut()) {
+                let wrote = if *g != *o { 0xffu8 } else { 0 };
+                *o = (*t & !wrote) | (*g & wrote);
+            }
+            // Title memory takes the merged bytes that differ from what it held.
+            let merged: &[u8] = &*old;
+            let mut found = Runs::new(n / 4);
+            let whole = [(0, n)];
+            let runs: &[(usize, usize)] = if found.collect(merged, &title[..], 0, gap) {
+                found.list()
+            } else {
+                &whole
+            };
+            for &(x, y) in runs {
+                let bytes = &merged[x..y];
+                crate::host::shaders_write(start + at + x, bytes);
+                written += self.put_run(start + at + x, bytes, as_read.as_deref().map(|r| &r[x..y]), "card");
+            }
+        } else {
+            // Title memory is not mapped there: the copy keeps what the card
+            // wrote, as before.
+            old.copy_from_slice(gpu);
+        }
+        // The card's side and its "before" take the result.
+        self.card_changed(at, at + n);
+        written
+    }
+
     /// [`relay`], for a copy in the card's memory: `gpu` is what the
     /// card's side held at offset `at` on when a fetch sent after send
     /// `fetched_after` (`crate::host`'s order of the queue) ran, in a piece
@@ -3510,6 +3859,16 @@ impl Shadow {
     /// `title` is scratch memory. Returns the bytes written to title
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
+        if let Some(gap) = copyback_runs() {
+            self.card_merge_relay_runs(at, gpu, fetched_after, title, gap)
+        } else {
+            self.card_merge_relay_span(at, gpu, fetched_after, title)
+        }
+    }
+
+    /// [`Shadow::card_merge_relay`] as it was: the whole first..last stretch
+    /// goes into title memory.
+    fn card_merge_relay_span(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
@@ -3563,6 +3922,89 @@ impl Shadow {
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         n
+    }
+
+    /// [`Shadow::card_merge_relay_span`] that merges and writes only the runs
+    /// of bytes the card changed (see [`Runs`]), each as the span way
+    /// writes its stretch, so the same bytes end where the span way leaves
+    /// them. Too many clusters, or too much in runs ([`Runs`]): the span way does the piece.
+    fn card_merge_relay_runs(
+        &self,
+        at: usize,
+        gpu: &[u8],
+        fetched_after: u64,
+        title: &mut Vec<u8>,
+        gap: usize,
+    ) -> usize {
+        let start = self.start as usize;
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if at + gpu.len() > self.len as usize {
+            return 0;
+        }
+        let side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as in `card_merge_relay_span`.
+        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let Some(first) = first_diff(gpu, held) else {
+            return 0;
+        };
+        let last = last_diff(gpu, held).unwrap_or(first);
+        let (lo, n) = (at + first, last + 1 - first);
+        let (g, h) = (&gpu[first..=last], &mut held[first..=last]);
+        let skip: Vec<(usize, usize)> = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            dirty
+                .iter()
+                .copied()
+                .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
+                .filter(|&(a, b)| a < lo + n && b > lo)
+                .collect()
+        };
+        // The card's changes are found before anything is merged: if they
+        // are too many for runs, the span way does the piece.
+        let mut found = Runs::new(n / 4);
+        for (a, b) in outside(lo, lo + n, skip) {
+            let (a, b) = (a - lo, b - lo);
+            if !found.collect(&g[a..b], &h[a..b], a, gap) {
+                drop(side);
+                return self.card_merge_relay_span(at, gpu, fetched_after, title);
+            }
+        }
+        title.clear();
+        title.resize(n, 0);
+        let mapped = crate::host::read_into((start + lo) as *const u8, title);
+        // The stretch as read: what the card did not change is the title's,
+        // and may have been written again since.
+        let as_read = (mapped && merge_race_on()).then(|| title.clone());
+        let mut written = 0;
+        for &(x, y) in found.list() {
+            // Title memory not mapped: the CPU's side keeps what the card
+            // wrote, as before, and nothing is put.
+            if !merge_piece(&g[x..y], &mut h[x..y], &mut title[x..y]) || !mapped {
+                continue;
+            }
+            let addr = start + lo + x;
+            let bytes = &title[x..y];
+            crate::host::shaders_write(addr, bytes);
+            written += if self.put_back_own(addr, bytes) {
+                bytes.len()
+            } else {
+                self.put_run(addr, bytes, as_read.as_deref().map(|r| &r[x..y]), "card relay")
+            };
+        }
+        written
+    }
+
+    /// The write of one run of the merge's bytes into title memory at `at`,
+    /// as the span way writes its stretch (the shaders' note is the caller's).
+    /// Returns the bytes written.
+    fn put_run(&self, at: usize, bytes: &[u8], read: Option<&[u8]>, which: &'static str) -> usize {
+        crate::watch::writing(at, bytes.len());
+        merge_race(read, (self.start, self.len), at, bytes, which);
+        crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), bytes.len());
+        bytes.len()
     }
 }
 
@@ -4276,6 +4718,200 @@ mod card_merge_tests {
         // older card byte is taken for a shader's write.
         let before = land(7);
         assert_eq!(before[title_byte], content[title_byte]);
+    }
+
+    /// A splitmix generator: the random edits below, reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// What one merge left behind: title memory (the copy's bytes), the
+    /// CPU's side, the copy's dirty notes, and the bytes the merge wrote.
+    struct Left {
+        title: Vec<u8>,
+        side: Vec<u8>,
+        dirty: Vec<(usize, usize)>,
+        written: usize,
+    }
+
+    /// One merge of `gpu` at offset `at` of a copy in the card's memory: its
+    /// CPU side is `base`, its title memory holds `title0` from `pad` bytes
+    /// past a 64 KiB line, its card notes are `dirty` and `sent`. `relay`
+    /// picks `card_merge_relay` (fetch number `after`) over `card_merge`;
+    /// `gap` picks the runs way with that gap, `None` the span way.
+    fn merge_once(
+        (buffer, staging): (&ID3D12Resource, &ID3D12Resource),
+        (base, title0, pad): (&[u8], &[u8], usize),
+        (dirty, sent): (&[(usize, usize)], &[(usize, usize, u64)]),
+        (relay, after, gap): (bool, u64, Option<usize>),
+        (at, gpu): (usize, &[u8]),
+    ) -> Left {
+        const PAGE: usize = 64 << 10;
+        let len = base.len();
+        let mut window = vec![0u8; len + 2 * PAGE];
+        let off = (PAGE - window.as_ptr() as usize % PAGE + pad) % PAGE;
+        let start = window.as_ptr() as usize + off;
+        window[off..off + len].copy_from_slice(title0);
+        let mut side = base.to_vec();
+        let mut shadow = Shadow::new(buffer.clone(), side.as_mut_ptr(), 0, start as u64, len as u64);
+        shadow.card = Some(Card {
+            staging: staging.clone(),
+            before: Mutex::new(None),
+            dirty: Mutex::new(dirty.to_vec()),
+            sent: Mutex::new(sent.to_vec()),
+            size: 0,
+        });
+        let mut title = Vec::new();
+        let written = match (relay, gap) {
+            (true, None) => shadow.card_merge_relay_span(at, gpu, after, &mut title),
+            (true, Some(gap)) => shadow.card_merge_relay_runs(at, gpu, after, &mut title, gap),
+            (false, None) => shadow.card_merge_span(at, gpu, &mut title),
+            (false, Some(gap)) => shadow.card_merge_runs(at, gpu, &mut title, gap),
+        };
+        let dirty = shadow
+            .card
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.dirty.lock().unwrap().clone());
+        drop(shadow);
+        Left {
+            title: window[off..off + len].to_vec(),
+            side,
+            dirty,
+            written,
+        }
+    }
+
+    /// The copy-back's merges on random edits of a 64 KiB piece of a copy in
+    /// the card's memory: the relay's (`card_merge_relay`, the path it takes
+    /// by default) and the card's (`card_merge`), each at random offsets and
+    /// lengths, at the piece's edges, with title memory on and off a 64 KiB
+    /// line. The runs way leaves title memory, the CPU's side and the dirty
+    /// notes as the span way does, for every gap, and writes no more bytes;
+    /// isolated edits write fewer.
+    #[test]
+    fn runs_leave_what_the_span_leaves_and_write_fewer_bytes() {
+        let (Some(buffer), Some(staging)) = (warp_buffer(), warp_buffer()) else {
+            panic!("no WARP device: the merge test cannot run");
+        };
+        const LEN: usize = 64 << 10;
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for round in 0..240 {
+            let relay = round % 2 == 0;
+            let pad = if round % 3 == 0 { 0 } else { 1 + rng.below(0xfffe) };
+            let base: Vec<u8> = (0..LEN).map(|_| rng.next() as u8).collect();
+            // Title memory: the same bytes, with a few writes of the title's.
+            let mut title0 = base.clone();
+            for _ in 0..rng.below(6) {
+                let i = rng.below(LEN);
+                title0[i] = rng.next() as u8;
+            }
+            // The piece: all of it, its first or last bytes, or an unaligned stretch.
+            let (at, n) = match round % 5 {
+                0 => (0, LEN),
+                1 => (0, 1 + rng.below(9)),
+                2 => {
+                    let k = rng.below(9);
+                    (LEN - 1 - k, 1 + rng.below(k + 1))
+                }
+                _ => {
+                    let at = rng.below(LEN);
+                    (at, 1 + rng.below(LEN - at))
+                }
+            };
+            // The card's bytes: isolated writes (sparse), stretches, a dense
+            // stretch, or about one byte in eight (scattered).
+            let mut gpu = base[at..at + n].to_vec();
+            let flip = |rng: &mut Rng, b: &mut u8| *b ^= 1 + rng.below(255) as u8;
+            match round % 4 {
+                0 => {
+                    for _ in 0..1 + rng.below(4) {
+                        let i = rng.below(n);
+                        flip(&mut rng, &mut gpu[i]);
+                    }
+                }
+                1 => {
+                    // Isolated edits, eight to sixty of them: several runs, some joined.
+                    for _ in 0..8 + rng.below(53) {
+                        let i = rng.below(n);
+                        flip(&mut rng, &mut gpu[i]);
+                    }
+                }
+                2 => {
+                    let s = rng.below(n);
+                    let e = (s + 1 + rng.below(n)).min(n);
+                    for b in &mut gpu[s..e] {
+                        flip(&mut rng, b);
+                    }
+                }
+                _ => {
+                    for b in &mut gpu {
+                        if rng.below(8) == 0 {
+                            flip(&mut rng, b);
+                        }
+                    }
+                }
+            }
+            // The card's notes of dirty and sent ranges, and the fetch's number.
+            let dirty: Vec<(usize, usize)> = (0..rng.below(3))
+                .map(|_| {
+                    let a = rng.below(LEN);
+                    (a, (a + 1 + rng.below(4096)).min(LEN))
+                })
+                .collect();
+            let sent: Vec<(usize, usize, u64)> = (0..rng.below(3))
+                .map(|_| {
+                    let a = rng.below(LEN);
+                    (a, (a + 1 + rng.below(4096)).min(LEN), 1 + rng.below(9) as u64)
+                })
+                .collect();
+            let after = rng.below(10) as u64;
+            let merge = |gap| {
+                merge_once(
+                    (&buffer, &staging),
+                    (&base, &title0, pad),
+                    (&dirty, &sent),
+                    (relay, after, gap),
+                    (at, &gpu),
+                )
+            };
+            let span = merge(None);
+            let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
+            for gap in [0, 8, 64, 1 << 20] {
+                let runs = merge(Some(gap));
+                let way = format!("round {round} (relay {relay}, gap {gap})");
+                assert_eq!(first(&runs.title, &span.title), None, "{way}: title memory differs");
+                assert_eq!(first(&runs.side, &span.side), None, "{way}: the CPU's side differs");
+                assert_eq!(runs.dirty, span.dirty, "{way}: the dirty notes differ");
+                assert!(
+                    runs.written <= span.written,
+                    "{way}: wrote {} bytes, the span {}",
+                    runs.written,
+                    span.written
+                );
+                // At most four isolated edits: with gaps of 64 or fewer the runs
+                // write at most 4 + 3 * 64 bytes, so a span past 256 is wider.
+                if round % 4 == 0 && gap <= 64 && span.written > 256 {
+                    assert!(
+                        runs.written < span.written,
+                        "{way}: isolated edits wrote {} bytes, as many as the span's {}",
+                        runs.written,
+                        span.written
+                    );
+                }
+            }
+        }
     }
 }
 
