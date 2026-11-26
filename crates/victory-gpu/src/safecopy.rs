@@ -180,6 +180,8 @@ pub(crate) struct Merged {
 /// must have been asked.
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
     let mut out = Merged { there: true, ..Merged::default() };
+    #[cfg(feature = "diagnostics")]
+    let before = sp_now();
     let mut at = 0;
     while at < len {
         let address = title.addr() + at;
@@ -241,6 +243,10 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         out.new += counts[0];
         out.dwords += counts[1];
     }
+    #[cfg(feature = "diagnostics")]
+    if !out.there {
+        check_back(before, sp_now(), "merge");
+    }
     out
 }
 
@@ -288,6 +294,8 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
 /// As [`copy`]'s.
 pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     assert_eq!(was.len(), now.len());
+    #[cfg(feature = "diagnostics")]
+    let before = sp_now();
     let n = now.len();
     let head = dst.addr().wrapping_neg() & 3;
     let head = head.min(n);
@@ -315,6 +323,10 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     };
     all &= single(0, head);
     all &= single(tail, n);
+    #[cfg(feature = "diagnostics")]
+    if !all {
+        check_back(before, sp_now(), "put");
+    }
     all
 }
 
@@ -338,9 +350,16 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let before = sp_now();
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    let copied = unsafe { victory_safe_copy(dst, src, len) != 0 };
+    #[cfg(feature = "diagnostics")]
+    if !copied {
+        check_back(before, sp_now(), "copy");
+    }
+    copied
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -356,6 +375,68 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+}
+
+/// Diagnostics, `VICTORY_RSP_CHECK=1` (diagnostics builds). A copy's fault
+/// resumes with the stack pointer its routine was called with: 8 mod 16. A
+/// copy, put or merge that fails leaves the stack pointer where its call found
+/// it. The first violation of either is logged with its instruction and routine.
+#[cfg(feature = "diagnostics")]
+#[inline(always)]
+fn sp_now() -> usize {
+    let sp: usize;
+    // SAFETY: a read of the register.
+    unsafe { std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    sp
+}
+
+#[cfg(feature = "diagnostics")]
+fn rsp_check_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("VICTORY_RSP_CHECK").is_ok_and(|v| v == "1"));
+    *ON
+}
+
+#[cfg(feature = "diagnostics")]
+static RSP_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "diagnostics")]
+fn rsp_logged(what: &str, routine: &str, at: usize, sp: usize, expect: &str) {
+    if !RSP_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            what,
+            routine,
+            at = format_args!("{at:#x}"),
+            sp = format_args!("{sp:#x}"),
+            expect,
+            "a copy resumed with its stack pointer off (VICTORY_RSP_CHECK=1): the first one"
+        );
+    }
+}
+
+/// For the fault handler: a copy's fault at `at`, resumed to `exit`, with the
+/// stack pointer `sp`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_fault(sp: usize, at: usize, exit: usize) {
+    if sp % 16 == 8 || !rsp_check_on() {
+        return;
+    }
+    let routine = if exit == victory_safe_copy_failed as *const () as usize {
+        "copy"
+    } else if exit == victory_safe_put_failed as *const () as usize {
+        "put"
+    } else {
+        "merge"
+    };
+    rsp_logged("fault", routine, at, sp, "8 mod 16 at the fault");
+}
+
+/// A copy, put or merge that failed: the stack pointer after its call is the
+/// one before it.
+#[cfg(feature = "diagnostics")]
+fn check_back(before: usize, after: usize, routine: &str) {
+    if after != before && rsp_check_on() {
+        rsp_logged("resume", routine, 0, after, &format!("{before:#x} before the call"));
+    }
 }
 
 #[cfg(test)]
@@ -744,5 +825,289 @@ mod tests {
             assert!(!copy(to.as_mut_ptr(), a.0, 8192));
         }
         assert!(guarded(a.0.addr() + 4096), "the guard flag was consumed");
+    }
+
+    /// Faults on the pool's threads, as a landing makes them: a page that is
+    /// not there, one read-only, one guarded. Each copy, put or merge that
+    /// meets one fails and resumes; the stack pointer comes back where it was,
+    /// aligned, the calls into Wine after it see it aligned, and what is kept
+    /// across them is still there. With `VICTORY_TEST_SKEW=1` each resume
+    /// comes back 8 bytes low, and this test must then fail.
+    #[test]
+    fn pool_threads_resume_faulted_copies_on_their_stack() {
+        use super::resume_probe::{Quiet, enter_wine, resumes};
+        assert!(on());
+        crate::land::each(8, &|job| {
+            let pages = Pages::new(4 << 12);
+            let mut old = 0;
+            let (missing, read_only, guard) = (pages.0.wrapping_add(4096), pages.0.wrapping_add(8192), pages.0.wrapping_add(12288));
+            // SAFETY: pages of our allocation.
+            unsafe {
+                VirtualFree(missing.cast(), 4096, MEM_DECOMMIT);
+                VirtualProtect(read_only.cast(), 4096, PAGE_READONLY, &mut old);
+            }
+            let quiet = Quiet::new();
+            let source = [0x3Cu8; 64];
+            let was: Vec<u8> = (0..64u8).collect();
+            let now: Vec<u8> = was.iter().map(|b| b ^ 0x81).collect();
+            for round in 0..200usize {
+                // SAFETY: the guard page of our allocation, guarded again.
+                unsafe { VirtualProtect(guard.cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old) };
+                let keep = (job, round);
+                let (mut to, mut held) = ([0u8; 64], [0u8; 64]);
+                // SAFETY: our buffer, and a page that is not there.
+                let ok = resumes!("a copy from a missing page", unsafe { copy(to.as_mut_ptr(), missing, 64) });
+                assert!(!ok);
+                enter_wine(&quiet);
+                // SAFETY: our buffer, and a read-only page (a write fails).
+                let ok = resumes!("a copy into a read-only page", unsafe { copy(read_only, source.as_ptr(), 64) });
+                assert!(!ok);
+                enter_wine(&quiet);
+                // SAFETY: our buffer, and a guard page (a read fails, and it stays one).
+                let ok = resumes!("a copy from a guard page", unsafe { copy(to.as_mut_ptr(), guard, 64) });
+                assert!(!ok && guarded(guard.addr()), "the guard page stays a guard page");
+                enter_wine(&quiet);
+                // SAFETY: a page that is not there.
+                let ok = resumes!("a put into a missing page", unsafe { put_changed(missing, &was, &now) });
+                assert!(!ok);
+                enter_wine(&quiet);
+                // SAFETY: a page that is not there, and buffers of ours that do not overlap.
+                let merged = resumes!("a merge into a missing page", unsafe { merge(missing, now.as_ptr(), held.as_mut_ptr(), 64, true) });
+                assert!(!merged.there);
+                enter_wine(&quiet);
+                // SAFETY: pages of our allocation that are there.
+                let ok = resumes!("copies and puts that do not fault", unsafe {
+                    copy(pages.0, to.as_ptr(), 64) && put_changed(pages.0.wrapping_add(64), &was, &now)
+                });
+                assert!(ok);
+                enter_wine(&quiet);
+                assert_eq!(keep, (job, round), "what is kept across the calls");
+            }
+        });
+        // With VICTORY_RSP_CHECK=1 (diagnostics builds) no copy may have
+        // resumed with its stack pointer off.
+        #[cfg(feature = "diagnostics")]
+        assert!(!RSP_LOGGED.load(std::sync::atomic::Ordering::Relaxed), "VICTORY_RSP_CHECK logged a resume");
+    }
+
+    /// Victims take faults and sleep in the kernel, on threads that a
+    /// suspender stops, takes the context of and resumes (what the wineserver
+    /// does to a thread it stops: a signal, then the context taken and given
+    /// back). Opt-in: `VICTORY_TEST_SUSPEND=1`, for `VICTORY_TEST_SECONDS`
+    /// (10). Each resume keeps its stack pointer, and the process lives to
+    /// the end.
+    #[test]
+    fn suspended_threads_keep_faulting_and_waiting() {
+        use super::resume_probe::{Quiet, enter_wine, resumes};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        };
+        if std::env::var_os("VICTORY_TEST_SUSPEND").is_none_or(|v| v != "1") {
+            return;
+        }
+        assert!(on());
+        /// `GetThreadContext` wants a 16-byte aligned context.
+        #[repr(C, align(16))]
+        struct Aligned(CONTEXT);
+        const VICTIMS: usize = 4;
+        let seconds = std::env::var("VICTORY_TEST_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(10u64);
+        let until = Instant::now() + Duration::from_secs(seconds);
+        let stop = AtomicBool::new(false);
+        let ids = Mutex::new(Vec::new());
+        // Nothing notifies this; the victims sleep in it with a timeout.
+        let gate = (Mutex::new(()), Condvar::new());
+        let waits = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for job in 0..VICTIMS {
+                let (stop, ids, gate, waits) = (&stop, &ids, &gate, &waits);
+                s.spawn(move || {
+                    // SAFETY: the calling thread's own identifier.
+                    ids.lock().unwrap().push(unsafe { GetCurrentThreadId() });
+                    let pages = Pages::new(2 << 12);
+                    // SAFETY: a page of our allocation, not there from now on.
+                    unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+                    let quiet = Quiet::new();
+                    let mut round = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        let keep = (job, round);
+                        let mut to = [0u8; 64];
+                        // SAFETY: our buffer, and the page that is not there.
+                        let ok = resumes!("a copy from a missing page", unsafe { copy(to.as_mut_ptr(), pages.0.add(4096), 64) });
+                        assert!(!ok);
+                        let guard = gate.0.lock().unwrap();
+                        let _ = gate.1.wait_timeout(guard, Duration::from_micros(300)).unwrap();
+                        waits.fetch_add(1, Ordering::Relaxed);
+                        enter_wine(&quiet);
+                        assert_eq!(keep, (job, round), "what is kept across the calls");
+                        round += 1;
+                    }
+                });
+            }
+            s.spawn(|| {
+                let handles = loop {
+                    let found = ids.lock().unwrap().clone();
+                    if found.len() == VICTIMS {
+                        // SAFETY: threads of this process, opened for what a stop needs.
+                        break found
+                            .iter()
+                            .map(|&id| unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) })
+                            .collect::<Vec<_>>();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let mut stops = 0u64;
+                while Instant::now() < until {
+                    for &handle in &handles {
+                        // SAFETY: a victim's thread, stopped and resumed here.
+                        if unsafe { SuspendThread(handle) } == u32::MAX {
+                            continue;
+                        }
+                        let mut context = Aligned(unsafe { std::mem::zeroed() });
+                        context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+                        // SAFETY: an aligned context of the right size, of the stopped thread.
+                        std::hint::black_box(unsafe { GetThreadContext(handle, &mut context.0) });
+                        // SAFETY: the thread stopped above.
+                        unsafe { ResumeThread(handle) };
+                        stops += 1;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                stop.store(true, Ordering::Relaxed);
+                for handle in handles {
+                    // SAFETY: our handles.
+                    unsafe { CloseHandle(handle) };
+                }
+                eprintln!("suspender: {stops} stops; victims waited {} times", waits.load(Ordering::Relaxed));
+            });
+        });
+        #[cfg(feature = "diagnostics")]
+        assert!(!RSP_LOGGED.load(std::sync::atomic::Ordering::Relaxed), "VICTORY_RSP_CHECK logged a resume");
+    }
+}
+
+/// What the tests of [`copy`] and of the handler in [`crate::watch`] check of
+/// a resumed thread: that its stack pointer is where it was, and aligned
+/// where code calls into Wine, and that the values kept across those calls
+/// are still there.
+#[cfg(test)]
+pub(crate) mod resume_probe {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    // Returns with the stack pointer 8 bytes low, as a resume with one push
+    // too few would leave it; `victory_test_unskew` takes that back.
+    std::arch::global_asm!(
+        ".globl victory_test_skew",
+        "victory_test_skew:",
+        "pop r11",
+        "sub rsp, 8",
+        "push r11",
+        "ret",
+        ".globl victory_test_unskew",
+        "victory_test_unskew:",
+        "pop r11",
+        "add rsp, 8",
+        "push r11",
+        "ret",
+    );
+
+    unsafe extern "system" {
+        fn victory_test_skew();
+        fn victory_test_unskew();
+    }
+
+    /// The stack pointer where this is read, in the frame that reads it.
+    #[inline(always)]
+    pub(crate) fn rsp() -> usize {
+        let sp: usize;
+        // SAFETY: a read of the register.
+        unsafe { std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+        sp
+    }
+
+    /// Where a resume leaves the stack pointer: where it was, or, with
+    /// `VICTORY_TEST_SKEW=1`, 8 bytes lower. Inlined into the frame that reads
+    /// it, so that the two readings compare like with like.
+    #[inline(always)]
+    pub(crate) fn resumed_at() -> usize {
+        if std::env::var_os("VICTORY_TEST_SKEW").is_none_or(|v| v != "1") {
+            return rsp();
+        }
+        // SAFETY: the first returns with the stack pointer 8 bytes low; the
+        // second takes that back before anything else runs.
+        unsafe {
+            victory_test_skew();
+            let sp = rsp();
+            victory_test_unskew();
+            sp
+        }
+    }
+
+    /// A check that the stack pointer `sp` is 16-byte aligned, where a call
+    /// into Wine is made.
+    pub(crate) fn aligned(sp: usize, at: &str) {
+        assert_eq!(sp % 16, 0, "{at}: stack pointer {sp:#x} is not 16-byte aligned");
+    }
+
+    /// A check that a resume left the stack pointer where it was.
+    pub(crate) fn same(before: usize, after: usize, at: &str) {
+        assert_eq!(after, before, "{at}: a resume moved the stack pointer from {before:#x} to {after:#x}");
+    }
+
+    /// Runs `$call`, which may fault and resume, with the stack pointer read
+    /// before and after it in this frame; gives `$call`'s result.
+    macro_rules! resumes {
+        ($what:literal, $call:expr) => {{
+            let before = $crate::safecopy::resume_probe::rsp();
+            let out = $call;
+            let after = $crate::safecopy::resume_probe::resumed_at();
+            $crate::safecopy::resume_probe::same(before, after, $what);
+            $crate::safecopy::resume_probe::aligned(after, $what);
+            out
+        }};
+    }
+    pub(crate) use resumes;
+
+    /// An event that nothing signals, closed when dropped.
+    pub(crate) struct Quiet(HANDLE);
+
+    impl Quiet {
+        pub(crate) fn new() -> Quiet {
+            // SAFETY: a manual-reset event with no name and no attributes.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(!event.is_null());
+            Quiet(event)
+        }
+    }
+
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            // SAFETY: our event.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The calls into Wine that follow a resume: the clock, a yield, and a
+    /// wait that times out. The stack pointer is read at each of them.
+    #[inline(always)]
+    pub(crate) fn enter_wine(quiet: &Quiet) {
+        let sp = rsp();
+        aligned(sp, "before Instant::now");
+        std::hint::black_box(std::time::Instant::now());
+        let sp = rsp();
+        aligned(sp, "after Instant::now");
+        std::thread::yield_now();
+        let sp = rsp();
+        aligned(sp, "after yield_now");
+        // SAFETY: an event of ours that nothing signals.
+        let waited = unsafe { WaitForSingleObject(quiet.0, 0) };
+        let sp = rsp();
+        aligned(sp, "after WaitForSingleObject");
+        assert_eq!(waited, WAIT_TIMEOUT);
     }
 }

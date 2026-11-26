@@ -2577,7 +2577,11 @@ pub(crate) fn install() {
         let context = unsafe { (*info).ContextRecord };
         let fail = move |exit: usize| {
             // SAFETY: the context the system passes, to go on from.
-            unsafe { (*context).Rip = exit as u64 };
+            unsafe {
+                #[cfg(feature = "diagnostics")]
+                crate::safecopy::check_fault((*context).Rsp as usize, r.ExceptionAddress as usize, exit);
+                (*context).Rip = exit as u64;
+            }
             EXCEPTION_CONTINUE_EXECUTION
         };
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -3902,6 +3906,33 @@ mod tests {
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
+    }
+
+    /// Title-like stores into guarded blocks, on the pool's threads: the
+    /// handler opens each block, the store goes on, and the code after it keeps
+    /// the stack pointer it had, aligned, and calls into Wine aligned.
+    #[test]
+    fn a_store_the_handler_opens_resumes_on_its_stack() {
+        use crate::safecopy::resume_probe::{Quiet, enter_wine, resumes};
+        assert!(crate::safecopy::on());
+        const JOBS: usize = 8;
+        let (section, one, two) = two_views(JOBS * BLOCK);
+        crate::land::each(JOBS, &|job| {
+            let block = one + job * BLOCK;
+            let quiet = Quiet::new();
+            for round in 0..200usize {
+                assert!(guard(block, block + BLOCK).is_some(), "the block is guarded for the store");
+                let keep = (job, round);
+                let at = block + 8 * (round + 1);
+                // SAFETY: a byte of our view; the handler opens its block.
+                resumes!("a store the handler opened", unsafe { (at as *mut u8).write(round as u8) });
+                // SAFETY: the byte written above.
+                assert_eq!(unsafe { (at as *const u8).read() }, round as u8);
+                assert_eq!(keep, (job, round));
+                enter_wine(&quiet);
+            }
+        });
+        drop_views(section, &[one, two], JOBS * BLOCK);
     }
 }
 
