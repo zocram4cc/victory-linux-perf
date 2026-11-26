@@ -875,6 +875,18 @@ mod tests {
                 let merged = resumes!("a merge into a missing page", unsafe { merge(missing, now.as_ptr(), held.as_mut_ptr(), 64, true) });
                 assert!(!merged.there);
                 enter_wine(&quiet);
+                // SAFETY: the read-only page of our allocation (a write fails).
+                let ok = resumes!("a put into a read-only page", unsafe { put_changed(read_only, &was, &now) });
+                assert!(!ok);
+                enter_wine(&quiet);
+                // SAFETY: the guard page of our allocation, guarded again, and buffers of ours.
+                unsafe { VirtualProtect(guard.cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old) };
+                // The merge into the missing page took the card's bytes into held: equal
+                // bytes are not read from the title, so the guarded merge needs them apart.
+                held = [0u8; 64];
+                let merged = resumes!("a merge from a guard page", unsafe { merge(guard, now.as_ptr(), held.as_mut_ptr(), 64, true) });
+                assert!(!merged.there && guarded(guard.addr()), "the guard page stays a guard page");
+                enter_wine(&quiet);
                 // SAFETY: pages of our allocation that are there.
                 let ok = resumes!("copies and puts that do not fault", unsafe {
                     copy(pages.0, to.as_ptr(), 64) && put_changed(pages.0.wrapping_add(64), &was, &now)
