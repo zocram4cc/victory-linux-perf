@@ -37,6 +37,8 @@ mod cores;
 #[cfg(windows)]
 mod debug_hud;
 pub mod descriptor;
+#[cfg(windows)]
+mod detile;
 pub mod device;
 #[cfg(windows)]
 pub mod ffx;

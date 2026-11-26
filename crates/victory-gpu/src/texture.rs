@@ -66,6 +66,14 @@ pub(crate) struct Staging {
     /// Whether the last check found the memory plain write-watched: its range then joins a
     /// submission's one asking ([`Staging::joins_asking`]).
     plain: std::sync::atomic::AtomicBool,
+    /// (Neptune) Its last upload was detiled on the card (`crate::detile`): the staging buffer
+    /// does not hold the texture, and refreshes only note what changed. An upload that goes
+    /// the CPU's way again clears it and has the buffer detiled anew.
+    card: std::sync::atomic::AtomicBool,
+    /// (Neptune) The staging buffer does not hold what the host copy was last filled from (the
+    /// card's detile filled it, or a check left the CPU's detile out): a list's copy from the
+    /// buffer has it detiled first ([`Staging::cpu_current`]).
+    stale: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     /// The title texture's shape, for `crate::texstore`.
@@ -1145,6 +1153,26 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let texture = resource as usize;
         list.defer_host(move || crate::texlate::whole(texture));
     }
+    // (Neptune) Detiled on the card (`crate::detile`): the copies read a slice of its ring,
+    // filled and detiled at this list's submission. What cannot go there now (a ring full,
+    // no table, or an in-run A/B phase without it) goes the CPU's way, its staging buffer
+    // detiled anew first if the last upload was the card's. Not an upload that leaves parts
+    // out ([`delta`]): those are what the staging buffer holds.
+    if crate::detile::now() && skip.is_empty() {
+        match crate::detile::reserve(&staging.layout, &staging.subs(), staging.read as u64, staging.bytes) {
+            Ok(upload) => {
+                staging.card.store(true, Relaxed);
+                upload_on_card(list, resource, texture, &copy, staging, upload);
+                return;
+            }
+            Err(why) => crate::detile::refused(why),
+        }
+    }
+    if crate::detile::on() {
+        staging.card.store(false, Relaxed);
+        let staging = staging.clone();
+        list.defer_host(move || staging.cpu_current());
+    }
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -1237,6 +1265,73 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
+        if waiting {
+            crate::descriptor::host::levels_waiting(staging.memory as u64);
+        }
+    });
+}
+
+/// (Neptune) Records `staging`'s upload from `upload`'s slice of the card's detile ring
+/// (`crate::detile`): the copies here, the fill and detile at the list's submission. What
+/// follows them is as for an upload from the staging buffer ([`upload_from`]).
+fn upload_on_card(
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+    copy: &crate::resource::HostTexture,
+    staging: Arc<Staging>,
+    upload: Arc<crate::detile::Upload>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(out) = crate::detile::out_buffer() else {
+        return;
+    };
+    for (i, footprint) in staging.footprints.iter().enumerate() {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: staging.first - staging.level0 + i as u32,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above; the ring lives for the run.
+            pResource: unsafe { std::mem::transmute_copy(&out) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: footprint.Offset + upload.out_offset(),
+                    ..*footprint
+                },
+            },
+        };
+        // SAFETY: an open list; both locations name live resources.
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    // As the CPU's upload: current from this list's submission on. The fill does not say
+    // dirty (it is the upload); a later check that finds the memory changed does.
+    {
+        let staging = staging.clone();
+        list.defer_host(move || {
+            staging.uploaded.store(true, Relaxed);
+            staging.dirty.store(false, Relaxed);
+        });
+    }
+    if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {
+        let start = staging.memory as u64;
+        list.defer_host(move || crate::descriptor::host::levels_changed_after(start));
+    }
+    list.defer_gpu_texture(staging.clone(), upload);
+    let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+    let Some(on_demand) = on_demand else {
+        let noted = staging;
+        list.defer_host(move || noted.note_held());
+        return;
+    };
+    list.defer_host(move || {
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         if waiting {
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
@@ -1899,16 +1994,157 @@ impl Staging {
         crate::texstore::keep(self.shape, &self.layout, tiled, parts);
     }
 
+    /// (Neptune) The subresources of the staging layout, for `crate::detile::reserve`.
+    fn subs(&self) -> Vec<crate::detile::Sub> {
+        self.footprints
+            .iter()
+            .zip(&self.rows)
+            .enumerate()
+            .map(|(i, (f, &rows))| {
+                let (mip, slice) = self.part(i);
+                crate::detile::Sub {
+                    mip,
+                    slice,
+                    offset: f.Offset,
+                    row_pitch: u64::from(f.Footprint.RowPitch),
+                    rows,
+                    depth: f.Footprint.Depth,
+                }
+            })
+            .collect()
+    }
+
+    /// (Neptune) At submission, for an upload detiled on the card: title memory as it is now
+    /// goes into the upload's slice and its detile into the submission's first list, whether
+    /// or not it changed since the last check (the list's copy reads this slice). Read as a
+    /// refresh reads it (through the copy, which stands unmapped pages as zeros), and noted
+    /// as a refresh notes it, so that the next check of the texture finds it as filled now.
+    /// A list submitted again while its last submission may still read the slice leaves it.
+    pub(crate) fn gpu_fill(&self, upload: &Arc<crate::detile::Upload>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if upload.in_flight() {
+            crate::detile::reuse(upload);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (start, size) = (self.memory as usize, self.read);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = crate::watch::writes(start, start + size, false).or_else(|| crate::watch::writes(start, start + size, true));
+        if let Some((now, _)) = asked {
+            last.asked = now;
+        }
+        with_read(size, |read| {
+            crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            last.hash = Some(digest(read));
+            last.converted = true;
+            self.stale.store(true, Relaxed);
+            let held = self.judge_levels();
+            let expected = if crate::detile::check_due() { self.expected(read, held) } else { None };
+            crate::detile::fill(upload, &read[..(upload.raw_len() as usize).min(size)], held, expected);
+        });
+        drop(last);
+        let preparing = &crate::host::PREPARING;
+        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        preparing[3].fetch_add(size as u64, Relaxed);
+    }
+
+    /// Levels on demand: which levels are the title's is judged here, once, for what the
+    /// card's detile holds from now on. `u32::MAX` (all) for other textures.
+    fn judge_levels(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.on_demand {
+            return u32::MAX;
+        }
+        let judged = self.judgement();
+        self.judged[0].store(judged[0], Relaxed);
+        self.judged[1].store(judged[1], Relaxed);
+        let held = self.held_levels(judged);
+        self.detiled.store(held, Relaxed);
+        held
+    }
+
+    /// (Neptune) What the card's detile of `read` must give (`VICTORY_GPU_DETILE_VERIFY`):
+    /// the CPU's detile into a buffer laid out as the staging buffer, with the ranges that
+    /// are the texture's (rows without their padding; the whole part for levels not held,
+    /// which are zeros). `None` if the CPU cannot detile it.
+    fn expected(&self, read: &[u8], held: u32) -> Option<crate::detile::Expected> {
+        let mut bytes = vec![0u8; self.bytes as usize];
+        let mut ranges = Vec::new();
+        let n = u64::from(self.layout.desc.element_bytes);
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = self.part(i);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let at = footprint.Offset as usize;
+            // The last subresource's last row ends at its bytes, not at a whole pitch.
+            let len = (pitch * rows as usize * f.Depth as usize).min(bytes.len().saturating_sub(at));
+            if mip < 32 && held & (1 << mip) == 0 {
+                ranges.push((at as u64, len as u64));
+                continue;
+            }
+            self.layout.detile(read, mip, slice, bytes.get_mut(at..at + len)?, pitch, pitch * rows as usize).ok()?;
+            let m = self.layout.mips.get(mip as usize)?;
+            for z in 0..u64::from(m.depth) {
+                for y in 0..u64::from(m.height) {
+                    ranges.push((at as u64 + z * (pitch as u64 * u64::from(rows)) + y * pitch as u64, u64::from(m.width) * n));
+                }
+            }
+        }
+        Some(crate::detile::Expected {
+            bytes,
+            ranges,
+            what: format!("{:?} at {:#x}", self.layout.desc, self.memory as usize),
+        })
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer: all
     /// of it, or (false) nothing, the buffer left as it was
     /// ([`detile_parts`]).
     fn detile(&self, tiled: &[u8]) -> bool {
+        self.detile_as(tiled, false)
+    }
+
+    /// (Neptune) Before a list's copy from the staging buffer runs (after the card's detile
+    /// filled the host copy, a later recording sent it to the card again, or the list is
+    /// submitted again): a stale buffer is detiled now, whatever the checks found.
+    fn cpu_current(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.stale.load(Relaxed) {
+            return;
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.stale.load(Relaxed) {
+            return;
+        }
+        with_read(self.read, |read| {
+            crate::host::copy_mapped(read.as_mut_ptr(), self.memory, self.read, false);
+            if self.detile_as(read, true) {
+                last.hash = Some(digest(read));
+                last.converted = true;
+            }
+        });
+    }
+
+    /// [`Staging::detile`]; `force`: into the buffer even while the texture is detiled on the card.
+    fn detile_as(&self, tiled: &[u8], force: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
         let judged = self.on_demand.then(|| self.judgement());
         let held = judged.map_or(u32::MAX, |judged| self.held_levels(judged));
+        // (Neptune) Detiled on the card: what changed is noted (dirty, the levels judged), and
+        // the next list that samples the texture uploads it there.
+        if !force && self.card.load(Relaxed) {
+            self.stale.store(true, Relaxed);
+            if let Some(judged) = judged {
+                self.judged[0].store(judged[0], Relaxed);
+                self.judged[1].store(judged[1], Relaxed);
+                self.detiled.store(held, Relaxed);
+            }
+            self.dirty.store(true, Relaxed);
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         if tracing::enabled!(tracing::Level::DEBUG) && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1947,6 +2183,7 @@ impl Staging {
             self.detiled.store(held, Relaxed);
         }
         self.dirty.store(true, Relaxed);
+        self.stale.store(false, Relaxed);
         true
     }
 }
@@ -2495,6 +2732,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         plain: std::sync::atomic::AtomicBool::new(false),
+        card: std::sync::atomic::AtomicBool::new(false),
+        stale: std::sync::atomic::AtomicBool::new(false),
         bytes: total,
         shape: desc.shape(),
         memory,
