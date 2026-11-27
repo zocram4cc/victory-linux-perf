@@ -39,7 +39,7 @@ in play now, interleaved pairs against the 16:10 set first thing next session). 
 
 ### 16:10 set (`main` afc584092, `bin/main-f9`)
 
-**Play set now: `play-fast10.sh`** on `main` afc584092 (`bin/main-f9`) with **`VICTORY_BUFFER_NO_WAIT=1
+**Play set from 16:10 to 18:10: `play-fast10.sh`** on `main` afc584092 (`bin/main-f9`) with **`VICTORY_BUFFER_NO_WAIT=1
 VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1`** (each can be set to 0): `play-fast9.sh` + clankerVI waves 24a/24b/29c
 (`send_copied` tests a copy's range before upgrading it; refresh jobs of 32 copies; `Batch::add` remembers its last
 hit; Some1sm) + buffer no-wait (eikkapine/victory-amd: new buffers of the submissions are not waited for until mapped;
