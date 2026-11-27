@@ -1861,6 +1861,80 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    /// What the title set, without what was made of it on a host list: the
+    /// state a part of the list translated on a host list of its own starts
+    /// from, before [`State::replay`] sets it there (`VICTORY_LIST_SPLIT`).
+    pub(crate) fn carry(&self) -> State {
+        let mut s = State::default();
+        s.pipeline = self.pipeline;
+        s.heaps = self.heaps;
+        s.graphics = self.graphics.clone();
+        s.compute = self.compute.clone();
+        s.vertex = self.vertex;
+        s.index = self.index;
+        s.topology = self.topology;
+        s.topology_set = self.topology_set;
+        s.target_handles = self.target_handles.clone();
+        s.depth_handle = self.depth_handle;
+        s.targets_set = self.targets_set;
+        s.viewports = self.viewports.clone();
+        s.scissors = self.scissors.clone();
+        s.blend = self.blend;
+        s.stencil = self.stencil;
+        s.depth_bounds = self.depth_bounds;
+        s
+    }
+
+    /// The first of the fields [`State::carry`] takes where `other` differs
+    /// (`VICTORY_LIST_SPLIT=verify`; compared as written out, so slow).
+    pub(crate) fn carried_differs(&self, other: &State) -> Option<&'static str> {
+        macro_rules! same {
+            ($($f:ident),*) => {$(
+                if format!("{:?}", self.$f) != format!("{:?}", other.$f) {
+                    return Some(stringify!($f));
+                }
+            )*};
+        }
+        same!(pipeline, heaps, graphics, compute, vertex, index, topology, topology_set, target_handles, depth_handle, targets_set, viewports, scissors, blend, stencil, depth_bounds);
+        None
+    }
+
+    /// The setters above that set the host list at once, for a stream read
+    /// ahead without one: what they keep, nothing set (`VICTORY_LIST_SPLIT`).
+    pub(crate) fn note_topology(&mut self, topology: u32) {
+        self.topology = topology;
+        self.topology_set = true;
+    }
+
+    pub(crate) fn note_targets(&mut self, handles: &[u64], depth: u64) {
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+    }
+
+    pub(crate) fn note_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        self.viewports.clear();
+        self.viewports.extend_from_slice(viewports);
+    }
+
+    pub(crate) fn note_scissors(&mut self, rects: &[RECT]) {
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
+    }
+
+    pub(crate) fn note_blend_factor(&mut self, factor: Option<&[f32; 4]>) {
+        self.blend = factor.copied();
+    }
+
+    pub(crate) fn note_stencil_ref(&mut self, reference: u32) {
+        self.stencil = Some(reference);
+    }
+
+    pub(crate) fn note_depth_bounds(&mut self, min: f32, max: f32) {
+        self.depth_bounds = Some([min, max]);
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.

@@ -221,6 +221,101 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `VICTORY_LIST_SPLIT=verify`, since the last line of the log: chunk ends
+/// where the scanned state was checked against the translation's, and those
+/// where it differed.
+static SPLIT_CHECKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `VICTORY_LIST_SPLIT=verify`: every chunk end of every list checks the
+/// state [`scan`] keeps against the translation's (slow; splits nothing).
+fn split_verify() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("VICTORY_LIST_SPLIT").is_ok_and(|v| v.trim() == "verify"));
+    *ON
+}
+
+/// Why a list's backlog is not split (`VICTORY_LIST_SPLIT`): fewer calls
+/// than are worth a host list of their own; waits or writes of memory
+/// values (they cut a list where they stand); copies that read and mark
+/// what the host wrote (the order of the lists decides); host work (it
+/// binds on the list of its own accord); a reset after the backlog's start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    Small,
+    Values,
+    Copies,
+    HostWork,
+    Reset,
+}
+
+/// `VICTORY_LIST_SPLIT`, since the last line of the log: closed backlogs
+/// seen, those that would be split and into how many parts, and those
+/// refused, by [`Refusal`].
+static SPLIT_SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Where the parts after the first begin (chunk indices) if `backlog`, a
+/// closed list's chunks not translated yet, is split into at most `parts`
+/// parts of about as many calls each, none of them before `least` calls in
+/// all; or why it is not.
+fn split_points(backlog: &VecDeque<Vec<u64>>, least: usize, parts: usize) -> Result<Vec<usize>, Refusal> {
+    let mut calls = Vec::with_capacity(backlog.len());
+    let value = [Plain::WAIT_VALUE, Plain::WAIT_VALUE64, Plain::WRITE32, Plain::WRITE64].map(|p| p as u64);
+    let copy = [Plain::COPY_RESOURCE as u64, Plain::COPY_RESOURCE_X as u64, COPY_TEXTURE];
+    for (c, chunk) in backlog.iter().enumerate() {
+        let (mut i, mut n) = (0, 0);
+        while i < chunk.len() {
+            let op = chunk[i] & 0xffff;
+            i += 1 + (chunk[i] >> 16) as usize;
+            n += 1;
+            if value.contains(&op) {
+                return Err(Refusal::Values);
+            }
+            if copy.contains(&op) {
+                return Err(Refusal::Copies);
+            }
+            if op == HOST_WORK {
+                return Err(Refusal::HostWork);
+            }
+            if op == RESET && (c, n) != (0, 1) {
+                return Err(Refusal::Reset);
+            }
+        }
+        calls.push(n);
+    }
+    let total: usize = calls.iter().sum();
+    if total < least || parts < 2 || backlog.len() < 2 {
+        return Err(Refusal::Small);
+    }
+    let (mut points, mut sum) = (Vec::new(), 0);
+    for (c, n) in calls.iter().enumerate().take(calls.len() - 1) {
+        sum += n;
+        if sum * parts >= total * (points.len() + 1) && points.len() + 1 < parts {
+            points.push(c + 1);
+        }
+    }
+    if points.is_empty() { Err(Refusal::Small) } else { Ok(points) }
+}
+
+/// The least calls a split backlog has, and the most parts it is split into
+/// (`VICTORY_LIST_SPLIT_CALLS`, 600; `VICTORY_LIST_SPLIT_PARTS`, 4).
+fn split_sizes() -> (usize, usize) {
+    static SIZES: std::sync::LazyLock<(usize, usize)> = std::sync::LazyLock::new(|| {
+        let number = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(or);
+        (number("VICTORY_LIST_SPLIT_CALLS", 600), number("VICTORY_LIST_SPLIT_PARTS", 4).clamp(1, 16))
+    });
+    *SIZES
+}
+
+/// Whether the last call of `backlog` is the title's close.
+fn ends_closed(backlog: &VecDeque<Vec<u64>>) -> bool {
+    let Some(chunk) = backlog.back() else { return false };
+    let (mut i, mut last) = (0, u64::MAX);
+    while i < chunk.len() {
+        last = chunk[i] & 0xffff;
+        i += 1 + (chunk[i] >> 16) as usize;
+    }
+    last == CLOSE
+}
+
 /// `VICTORY_LANE_SPREAD`: per submission the Lane went on with, since the last
 /// frame-rate line (see [`note_submission`]). The tail of a submission is how
 /// long its last list's translation ran past the submission.
@@ -267,6 +362,9 @@ pub(crate) struct Recording {
     busy_ns: AtomicU64,
     busy_after_close_ns: AtomicU64,
     queued_after_close_ns: AtomicU64,
+    /// `VICTORY_LIST_SPLIT=verify`: the state its stream sets, as [`scan`]
+    /// keeps it, checked against the translation's after every chunk.
+    scanned: Mutex<Option<crate::draw::State>>,
 }
 
 #[derive(Default)]
@@ -280,6 +378,8 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// `VICTORY_LIST_SPLIT=verify`: whether its closed backlog was judged.
+    split_judged: bool,
 }
 
 impl Recording {
@@ -299,6 +399,25 @@ impl Recording {
             busy_ns: AtomicU64::new(0),
             busy_after_close_ns: AtomicU64::new(0),
             queued_after_close_ns: AtomicU64::new(0),
+            scanned: Mutex::new(None),
+        }
+    }
+
+    /// `VICTORY_LIST_SPLIT=verify`: `chunk` was just translated on `back`;
+    /// the state the stream has set so far, as [`scan`] keeps it, is checked
+    /// against what the translation keeps.
+    fn verify_scan(&self, back: This, chunk: &[u64]) {
+        let mut scanned = held(&self.scanned);
+        let scanned = scanned.get_or_insert_with(crate::draw::State::default);
+        scan(scanned, chunk);
+        // SAFETY: a list of ours, which only this thread translates now.
+        let real = unsafe { &(*back.cast::<List>()).state };
+        let differs = held(real).carried_differs(scanned);
+        SPLIT_CHECKS[0].fetch_add(1, Relaxed);
+        if let Some(field) = differs {
+            if SPLIT_CHECKS[1].fetch_add(1, Relaxed) < 8 {
+                tracing::warn!(field, "list split verify: the scanned state differs from the translation's");
+            }
         }
     }
 
@@ -324,6 +443,18 @@ impl Recording {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
+                if split_verify() && !inner.split_judged && ends_closed(&inner.chunks) {
+                    inner.split_judged = true;
+                    let (least, parts) = split_sizes();
+                    SPLIT_SEEN[0].fetch_add(1, Relaxed);
+                    match split_points(&inner.chunks, least, parts) {
+                        Ok(points) => {
+                            SPLIT_SEEN[1].fetch_add(1, Relaxed);
+                            SPLIT_SEEN[2].fetch_add(points.len() as u64 + 1, Relaxed);
+                        }
+                        Err(why) => _ = SPLIT_SEEN[3 + why as usize].fetch_add(1, Relaxed),
+                    }
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
@@ -342,6 +473,9 @@ impl Recording {
                 self.calls.fetch_add(calls, Relaxed);
                 self.busy_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
                 self.busy_after_close_ns.fetch_add(past(started, now_ns(), self.title_closed_ns.load(Relaxed)), Relaxed);
+            }
+            if split_verify() && !self.abandoned.load(Acquire) {
+                self.verify_scan(back, &chunk);
             }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
@@ -481,6 +615,14 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    if split_verify() {
+        let [checked, differing] = SPLIT_CHECKS.each_ref().map(|c| c.swap(0, Relaxed));
+        let s = SPLIT_SEEN.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "list split verify (VICTORY_LIST_SPLIT=verify): {checked} chunk ends checked, {differing} differing; closed backlogs a frame {:.1}: would split {:.1} into {:.1} parts; not: small {:.1}, value waits/writes {:.1}, copies {:.1}, host work {:.1}, reset {:.1}",
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
+        );
+    }
 }
 
 /// Nanoseconds since the first call, plus one (0 means not yet).
@@ -1024,6 +1166,81 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     (calls, closed)
 }
 
+/// `count` things at `items` (none if null).
+fn items<'a, T>(items: *const T, count: usize) -> &'a [T] {
+    if items.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: a stream holds `count` of them there.
+    unsafe { std::slice::from_raw_parts(items, count) }
+}
+
+/// What the calls of `stream` set, kept in `state` without a host list, as
+/// [`translate`]'s calls keep it: the state a part of the list that starts
+/// after them begins with (`VICTORY_LIST_SPLIT`). Calls that set nothing
+/// are passed over.
+fn scan(state: &mut crate::draw::State, stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
+        i += 1 + len;
+        let word = |k: usize| w.get(k).copied().unwrap_or(0);
+        let n = word(0) as usize;
+        let is = |p: Plain| op == p as u64;
+        if is(Plain::TOPOLOGY) {
+            state.note_topology(word(0) as u32);
+        } else if is(Plain::STENCIL_REF) {
+            state.note_stencil_ref(word(0) as u32);
+        } else if is(Plain::DEPTH_BOUNDS) {
+            state.note_depth_bounds(f32::unword(word(0)), f32::unword(word(1)));
+        } else if is(Plain::COMPUTE_TABLE) || is(Plain::GRAPHICS_TABLE) {
+            state.set_table(is(Plain::COMPUTE_TABLE), word(0) as u32, word(1));
+        } else if is(Plain::COMPUTE_CONSTANT) || is(Plain::GRAPHICS_CONSTANT) {
+            state.set_constants(is(Plain::COMPUTE_CONSTANT), word(0) as u32, &[word(1) as u32], word(2) as u32);
+        } else if is(Plain::COMPUTE_VIEW) || is(Plain::GRAPHICS_VIEW) {
+            state.set_view(is(Plain::COMPUTE_VIEW), word(0) as u32, word(1));
+        } else if is(Plain::SET_PIPELINE) {
+            state.set_pipeline(word(0) as This);
+        } else {
+            match op {
+                RESET => state.reset(word(0) as This),
+                VIEWPORTS => state.note_viewports(items(at(w, 1, n), n)),
+                SCISSORS => state.note_scissors(items(at(w, 1, n), n)),
+                // SAFETY: four floats in the stream, or null.
+                BLEND_FACTOR => state.note_blend_factor(unsafe { at::<[f32; 4]>(w, 1, n).as_ref() }),
+                HEAPS => state.set_heaps(items(at(w, 1, n), n)),
+                COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+                    let count = word(1) as usize;
+                    state.set_constants(op == COMPUTE_CONSTANTS, word(0) as u32, items(at(w, 2, count), count), (word(0) >> 32) as u32);
+                }
+                // SAFETY: a view in the stream, or null.
+                INDEX_BUFFER => state.set_index_buffer(unsafe { at::<IndexView>(w, 1, n).as_ref() }),
+                VERTEX_BUFFERS => {
+                    let (start, count) = (word(0) as u32, (word(0) >> 32) as u32);
+                    if word(1) != 0 {
+                        state.set_vertex_buffers(start, items(at_or::<VertexView>(w, 2), count as usize));
+                    } else {
+                        state.clear_vertex_buffers(start, count);
+                    }
+                }
+                TARGETS => {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if word(1) >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if word(2) != 0 { place(n) } else { 0 };
+                    state.note_targets(&handles[..n.min(8)], depth);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
@@ -1165,5 +1382,79 @@ mod tests {
         let want = [&b, &d, &a, &c];
         assert_eq!(order.len(), want.len());
         assert!(order.iter().zip(want).all(|(got, want)| Arc::ptr_eq(got, want)), "order {:?}", order.iter().map(|r| [&a, &b, &c, &d].iter().position(|x| Arc::ptr_eq(x, r))).collect::<Vec<_>>());
+    }
+
+    /// A call written as [`Front::put_with`] writes it.
+    fn call(op: u64, args: &[u64], blob: &[u8]) -> Vec<u64> {
+        let mut words = vec![0; 1 + args.len() + blob.len().div_ceil(8)];
+        words[1..1 + args.len()].copy_from_slice(args);
+        for (k, b) in blob.iter().enumerate() {
+            words[1 + args.len() + k / 8] |= u64::from(*b) << (k % 8 * 8);
+        }
+        words[0] = op | ((words.len() - 1) as u64) << 16;
+        words
+    }
+
+    /// Every call that sets state is kept by the scan a part of a split list
+    /// starts from: one call of each changes what [`crate::draw::State::carry`]
+    /// takes. (`HEAPS` looks its heaps up, which needs a device.)
+    #[test]
+    fn the_scan_keeps_every_state_call() {
+        let floats = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let rect = [1i32, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let constants = [5u32, 6].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let view = [0x40u8; 16];
+        let calls: Vec<(&str, Vec<u64>)> = vec![
+            ("RESET", call(RESET, &[0x50], &[])),
+            ("TOPOLOGY", call(Plain::TOPOLOGY as u64, &[5], &[])),
+            ("STENCIL_REF", call(Plain::STENCIL_REF as u64, &[3], &[])),
+            ("DEPTH_BOUNDS", call(Plain::DEPTH_BOUNDS as u64, &[0.25f32.word(), 0.75f32.word()], &[])),
+            ("COMPUTE_TABLE", call(Plain::COMPUTE_TABLE as u64, &[1, 0x10], &[])),
+            ("GRAPHICS_TABLE", call(Plain::GRAPHICS_TABLE as u64, &[1, 0x10], &[])),
+            ("COMPUTE_CONSTANT", call(Plain::COMPUTE_CONSTANT as u64, &[0, 7, 0], &[])),
+            ("GRAPHICS_CONSTANT", call(Plain::GRAPHICS_CONSTANT as u64, &[0, 7, 0], &[])),
+            ("COMPUTE_VIEW", call(Plain::COMPUTE_VIEW as u64, &[0, 0x20], &[])),
+            ("GRAPHICS_VIEW", call(Plain::GRAPHICS_VIEW as u64, &[0, 0x20], &[])),
+            ("SET_PIPELINE", call(Plain::SET_PIPELINE as u64, &[0x30], &[])),
+            ("VIEWPORTS", call(VIEWPORTS, &[1], &floats(&[0.0, 0.0, 64.0, 32.0, 0.0, 1.0]))),
+            ("SCISSORS", call(SCISSORS, &[1], &rect)),
+            ("BLEND_FACTOR", call(BLEND_FACTOR, &[1], &floats(&[0.5; 4]))),
+            ("COMPUTE_CONSTANTS", call(COMPUTE_CONSTANTS, &[2, 2], &constants)),
+            ("GRAPHICS_CONSTANTS", call(GRAPHICS_CONSTANTS, &[2, 2], &constants)),
+            ("INDEX_BUFFER", call(INDEX_BUFFER, &[1], &view[..size_of::<IndexView>()])),
+            ("VERTEX_BUFFERS", call(VERTEX_BUFFERS, &[1 << 32, 1], &view[..size_of::<VertexView>()])),
+            ("TARGETS", call(TARGETS, &[1, 1, 0], &[0; RECORD * 8])),
+        ];
+        let missed: Vec<&str> = calls
+            .iter()
+            .filter(|(_, stream)| {
+                let mut state = crate::draw::State::default();
+                scan(&mut state, stream);
+                crate::draw::State::default().carried_differs(&state.carry()).is_none()
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(missed.is_empty(), "calls the scan does not keep: {missed:?}");
+    }
+
+    /// A big closed backlog of draws is split at chunk ends into parts of
+    /// about as many calls; one with a copy, a value wait, or too few calls
+    /// is not.
+    #[test]
+    fn backlogs_split_where_they_may() {
+        let draws = |n: usize| (0..n).flat_map(|_| call(Plain::DRAW as u64, &[3, 1, 0, 0], &[])).collect::<Vec<u64>>();
+        let backlog = |chunks: Vec<Vec<u64>>| chunks.into_iter().collect::<VecDeque<_>>();
+        let mut first = call(RESET, &[0], &[]);
+        first.extend(draws(199));
+        let big = backlog(vec![first, draws(200), draws(200), draws(200)]);
+        assert_eq!(split_points(&big, 600, 4), Ok(vec![1, 2, 3]));
+        assert_eq!(split_points(&big, 600, 2), Ok(vec![2]));
+        let mut copied = big.clone();
+        copied[2].extend(call(COPY_TEXTURE, &[0, 0], &[]));
+        assert_eq!(split_points(&copied, 600, 4), Err(Refusal::Copies));
+        let mut waited = big.clone();
+        waited[1].extend(call(Plain::WAIT_VALUE as u64, &[0, 0, 0], &[]));
+        assert_eq!(split_points(&waited, 600, 4), Err(Refusal::Values));
+        assert_eq!(split_points(&backlog(vec![draws(100), draws(100)]), 600, 4), Err(Refusal::Small));
     }
 }
