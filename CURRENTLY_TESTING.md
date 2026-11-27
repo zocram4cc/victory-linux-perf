@@ -22,7 +22,22 @@ bimodal; differences under ~5 ms need ≥4 runs an arm).
   hand-off included. The card's own timestamps (`VICTORY_CARD_SPANS=1`, diag) give the real figure (below).
 - Release build (`--features scripted`), caches warm (prebuild + full `warm`, 93,821 pipelines).
 
-## Latest (2026-11-28 day): `main` = afc584092
+## Latest (2026-11-28 evening): `main` = 6e5d91f82
+
+**Play set now (18:10): `play-fast10.sh` on `bin/main-f10m`** = `main` 6e5d91f82 built with `--features mimalloc`
+(RYUKI d1dee3c67; kroeeee ae8801902 has the same) + **`VICTORY_WIDE_WORKERS=2`** (dfmbrollins ea1a7a8c1, ported as
+55b90a856: 2 refresh helpers, default 4 here), on top of the 16:10 set below. **Not validated yet** (the user's call:
+in play now, interleaved pairs against the 16:10 set first thing next session). Rollbacks: `VICTORY_WIDE_WORKERS=4`;
+`bin/main-f10` (same code, plain allocator); `bin/main-f9` (the 16:10 set). Live check: the game runs exactly two
+`victory-wide-*` threads with it.
+
+- One exclusive run of it (`f10m1`: builds frozen, nothing else on the machine): **45.9 ms**, ms per 1k draws 5.38,
+  frame p95 53.7, worst frame per second p95 159, 11 of 75 seconds with a frame >100 ms, 0 device losses. Against the
+  16:10 set in the same evening (other batches, so indicative): 49.1 / 47.2 ms, per 1k 5.58 / 5.49, p95 63.0 / 57.1,
+  worst/s 153 / 181, 13 / 12 seconds >100 ms. Each change alone landed at the same ~45.5–46 ms: not additive, which
+  fits the submitting thread now waiting on list translation.
+
+### 16:10 set (`main` afc584092, `bin/main-f9`)
 
 **Play set now: `play-fast10.sh`** on `main` afc584092 (`bin/main-f9`) with **`VICTORY_BUFFER_NO_WAIT=1
 VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1`** (each can be set to 0): `play-fast9.sh` + clankerVI waves 24a/24b/29c
@@ -107,6 +122,12 @@ graphics pool 15 %, the rest 4 %. Only 0.4 MB of the ~30 MB refreshed a frame ac
 | **`VICTORY_SWEEP_ASYNC=1`** (RAZDA4A XEN d16ca9a7d, sweep part: the periodic sweep on a thread of its own, no drain of the flights) | in-run, 9 matched pairs: −0.8 | **worst frame per second −9.0 ms** (6 pairs; the 9–11 ms sweep stalls) | sc-swp2: 0 device losses; in the validation stack |
 | fewer allocations on the submitting thread (SubmitChain 8a35163e9/7d464be82, result-identical) | 48.9 / 47.9 vs 47.8 / 49.4 | per 1k draws 5.67 / 5.63 vs 5.36 / 5.66 | sc-ab2: pairs disagree; neutral; kept out of the stack |
 | `VICTORY_CLEAN_FAST` (clankerVI's PAGE_MAX idea, by ZeroCopy: the 'is this copy clean?' check answered from lock-free per-page latest-write atomics) | in-run, 3 matched pairs: +0.15 (8 skipped) | all phases: per 1k draws 6.60 → 6.05, but on-phases drew +9 % | zc-cf-ab: verify 0 differences in 16.8 M answers; no gain measurable while the submit thread waits on lists; off; re-test after the list fixes |
+| `VICTORY_LIST_CBV_CACHE` (clankerVI wave 27, ListCaches) | in-run, 7 matched pairs: +0.30 | list threads 336 → 333 ms a frame; list wait 7.5 → 6.8 | lc-ab1: no gain; unmerged (picture check pending, needs a diag exe) |
+| clankerVI waves 28 (batched CopyDescriptors) + 27B + 30 (result-identical) | pairs: 49.5 (M, 3 runs) vs 48.75 (P, 2) | list threads −3 % (347 → 336.5 ms); **list wait unchanged (8.56 → 8.63)** | the submitting thread waits on *when particular lists finish*, not on pool throughput; unmerged |
+| list-thread lock cuts (SubmitChain 7ab6e5523: `texture_at` read lock, `HostHeap::keep` fast path) | 49.5 / 49.9 vs 51.1 / 49.5 | **submit thread worked +4.0 / +3.1**, prep +3 | sc-ab3: worse in both pairs; reverted (2e8325d2e) |
+| `VICTORY_THIN_THREADS=10` (list threads; 8 default) | 49.2 / 49.3 vs 48.0 / 51.9 (mean +0.7) | heap 11.0 / 8.7 vs 8.5 / 12.0 | thin1b: pairs disagree; worst frame per second better in both (257 → 109, 204 → 150) but >100 ms seconds mixed; stays 8 |
+| **`VICTORY_WIDE_WORKERS`** 2 / 6 vs 4 (refresh helpers; dfmbrollins) | 2: 47.8 / 45.5 vs 49.1 / 47.2 (**−1.5**); 6: 48.6 / 45.4 (−1.15) | worst frame per second p95: 2 → 108 / 144, 6 → 123 / 138, 4 → 153 / 181 | wide1: both beat 4 in every comparison (non-monotonic, so the baselines may have been unlucky); **2 in play** (user) |
+| **mimalloc** (`--features mimalloc`) | 46.5 / 46.0 vs 45.8 / 45.6 (**−0.55**) | **prep −2.3 / −1.8**; per 1k −0.11 / −0.12 | cw-ab4b: hitches neutral; crates published 2026-05-22; **in play** (user) |
 
 - Wine microbenchmark (`GetWriteWatch` latency while 4 threads storm the lock): with others asking too,
   p99 124–175 µs → 4–6 µs and 5–6× the throughput; with others taking guard faults the asking thread
@@ -152,20 +173,19 @@ The median moved; the 100–280 ms hitches did not (they vary 4–19 seconds a r
 RAZDA4A's unlocked fence/value settle and 2 MB compare buffer (those settles cost 0.0 ms here), victory-amd's
 `HOLES_ONCE` (0–4 hole questions a frame here), RYUKI's list-thread priority and count, fat LTO.
 
-### In progress (queue as of 16:40; the GPU queue stops at the build window ~17:41 today)
+### Next session (queue)
 
-| ~When | Run | What | Upside [estimate] |
-|---|---|---|---|
-| 16:33 → 16:40 | `lc-ab1` (ListCaches) | `VICTORY_LIST_CBV_CACHE` (clankerVI wave 27: in-place constant-buffer views cached per list), in-run | 2–5 ms (ceiling ~8, the list wait) |
-| 16:40 → 16:54 | ListCaches pairs | main vs main + waves 28 (batched CopyDescriptors), 27B, 30 (result-identical) | 1–3 ms |
-| 16:54 → 17:06 | ListCaches pictures | M, M2 (control: runs aren't pixel-deterministic), P, P + CBV cache | gate before any merge |
-| 17:06 → 17:20 | `sc-ab3` (SubmitChain) | list-thread lock cuts (texture_at read lock, `HostHeap::keep` lock-free fast path), pairs | 1–4 ms |
-| 17:20 → 17:41 | `thin1` | 8 / 10 / 12 list threads on this play set | 0–3 ms |
+1. **Validation**: `play-fast10` on `bin/main-f10m` + 2 helpers vs the 16:10 set (`bin/main-f9`, 4 helpers), interleaved
+   pairs, restored save.
+2. **Which list is late** (ListCaches' `VICTORY_LANE_SPREAD` counter, built, `lc-spread1`): per submission, the spread
+   from its first list closed to its last, the wake lag, and the slowest list's calls / busy time / queue delay. Lists
+   are the critical path (the submitting thread waits ~8.5 ms a frame), and cutting list-thread work didn't shorten it.
+3. Then: wave 28's dynamic slab (`VICTORY_LIST_SLAB`), ListCaches' picture check with a diag exe, `CLEAN_FAST`
+   re-test, ZeroCopy's `VirtualQuery` skip, the Lane's 100 µs wake (`VICTORY_LANE_FINE`, ceiling ~0.4 ms), GPU detile,
+   upstream triage leftovers (`VICTORY_EXACT_NO_WAIT` A/B, xavifortes `RefreshRanges` and the SRV-binding cache).
 
-Next session: validation of the list winners vs `play-fast10`; `CLEAN_FAST` re-test (600 rows); ZeroCopy's skip of
-Wine's `VirtualQuery` when our books know a block's protection; the Lane's 100 µs wake (`VICTORY_LANE_FINE`, ceiling
-~0.4 ms now); GPU detile (skornuta's port, with a verify readback); mimalloc. Open risk: `VICTORY_WINDOWS_BAR_MB=4096`
-(clankerVI removed it after CPU overwrites of in-flight BAR windows; ours not checked; see RISKS in the lab notes).
+Open risk: `VICTORY_WINDOWS_BAR_MB=4096` (clankerVI removed it after CPU overwrites of in-flight BAR windows; ours not
+checked; see RISKS in the lab notes).
 
 ## Latest (2026-11-28 night): `main` = 123ea30a0
 
