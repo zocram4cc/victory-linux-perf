@@ -194,6 +194,12 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
+    // The heap is opened where the title has the pages, if the runtime shows
+    // them as memory of their own (`crate::inplace::title_memory_home`,
+    // `xmem`'s `home_on`). A stretch that is a view is opened as before.
+    if crate::inplace::at_home(first as usize, bytes as usize) {
+        return open_at_home(device, first, bytes);
+    }
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
     let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
@@ -227,6 +233,56 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             Err((5, format!("refused by the host: {e}")))
         }
     }
+}
+
+/// Under Wine, with `VICTORY_PORT_HOME=1`: opens `[first, first + bytes)`,
+/// pages the runtime shows as memory of their own, as a heap right there
+/// ([`open_region`]). No view of ours: while the heap stands these pages must
+/// stay as they are (the runtime tells before it takes them away,
+/// `crate::inplace::title_memory_home`, and the guards leave them alone).
+///
+/// The host says yes also where it gave the heap memory of its own, so the
+/// card is asked what it reads there. It read zeros in 3 launches of 13
+/// (runs 42, 44 and 49 of upstream's docs/linux-wine.md): the kernel takes
+/// memory by address only as one mapping, and the pieces the runtime
+/// committed one by one were several (`xmem`'s `whole_home`, which now makes
+/// the stretch one mapping first). Should the card read zeros all the same,
+/// the heap is let go and opened again, a few times, and then the stretch is
+/// given up for good (`crate::inplace::home_given_up`): copied as before, its
+/// pages guarded as views are.
+fn open_at_home(device: &ID3D12Device, first: u64, bytes: u64) -> Result<Region, (usize, String)> {
+    const TRIES: u32 = 4;
+    if !committed(first as usize, bytes as usize) {
+        return Err((4, "pages of the stretch are not committed".to_owned()));
+    }
+    for attempt in 1..=TRIES {
+        let heap = crate::inplace::open(device, crate::inplace::From::Part(first as usize, bytes as usize)).map_err(|e| (5, format!("refused by the host: {e}")))?;
+        let shows = crate::inplace::heap_shows(device, &heap, first as usize, bytes as usize);
+        // Diagnostics (`VICTORY_PORT_HOME_FAIL=1`, read here): as if the card
+        // had read zeros every time, to see what a stretch given up costs.
+        #[cfg(feature = "diagnostics")]
+        let shows = if std::env::var_os("VICTORY_PORT_HOME_FAIL").is_some_and(|v| v == "1") { Some(false) } else { shows };
+        if shows != Some(false) {
+            tracing::info!(
+                start = format_args!("{first:#x}"),
+                bytes,
+                card_reads_it = ?shows,
+                attempt,
+                "renderer port 1: a stretch of the title's graphics memory opened as a host heap where the title has it (pages shown as memory of their own, under Wine)"
+            );
+            return Ok(Region { start: first, end: first + bytes, heap });
+        }
+        tracing::warn!(
+            start = format_args!("{first:#x}"),
+            bytes,
+            attempt,
+            "renderer port 1: the card reads zeros in the heap the host opened on the title's pages (the host gave it memory of its own: the pages are not one mapping of the process's own to the kernel)"
+        );
+        drop(heap);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    crate::inplace::home_given_up(first as usize, bytes as usize);
+    Err((5, "the card reads zeros in the heap the host opened on the title's pages".to_owned()))
 }
 
 /// Whether every page of `[at, at + len)` is committed.
@@ -318,6 +374,61 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under Wine, on the card (nothing is tried elsewhere): a stretch whose
+    /// pages are memory of their own is opened where it is, and the card
+    /// reads and writes the bytes at that address.
+    #[test]
+    fn under_wine_a_stretch_at_home_is_opened_where_it_is_and_the_card_reads_it() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        if !crate::wine::on_wine() {
+            return;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        let made = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) };
+        let Some(device) = device.filter(|_| made.is_ok()) else {
+            eprintln!("not tried: no device");
+            return;
+        };
+        let k64 = K64 as usize;
+        let bytes = 8 * k64;
+        let bytes_at = |at: usize, len: usize| -> &'static [u8] {
+            // SAFETY: committed memory of the test's own, never freed before the last look.
+            unsafe { std::slice::from_raw_parts(at as *const u8, len) }
+        };
+        // SAFETY: memory, a section and a view of the test's own.
+        unsafe {
+            // As the runtime shows pages at home: private memory, told as two
+            // views of a section that follow one another.
+            let home = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let section = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, bytes as u32, std::ptr::null()) as usize;
+            assert!(home != 0 && section != 0);
+            crate::inplace::title_memory_section(section, bytes as u64, true);
+            crate::inplace::title_memory_view(home, bytes / 2, section, 0);
+            crate::inplace::title_memory_view(home + bytes / 2, bytes / 2, section, (bytes / 2) as u64);
+            crate::inplace::title_memory_home(home, bytes, true);
+            for i in 0..bytes {
+                ((home + i) as *mut u8).write((i as u8).wrapping_mul(7).wrapping_add(3));
+            }
+            let region = open_region(&device, home as u64 + K64, home as u64 + 2 * K64).unwrap_or_else(|e| panic!("not opened: {e:?}"));
+            assert_eq!((region.start, region.end), (home as u64, (home + bytes) as u64), "the whole stretch, where the title has it");
+            let buffer = crate::inplace::place(&device, &region.heap, K64, K64).unwrap();
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            assert!(rig.fetch(&buffer, 0, k64).unwrap() == bytes_at(home + k64, k64), "the card reads the bytes at the title's address");
+            ((home + k64 + 5) as *mut u8).write(0x77);
+            assert!(rig.fetch(&buffer, 0, k64).unwrap() == bytes_at(home + k64, k64), "and those written afterwards");
+            rig.store(&buffer, 16, &[0xa5; 64]).unwrap();
+            assert_eq!(bytes_at(home + k64 + 16, 64), [0xa5; 64], "the card's write is at the title's address");
+            drop((buffer, region));
+            crate::inplace::title_memory_home(home, bytes, false);
+            crate::inplace::views_gone(home, bytes);
+            assert!(!crate::inplace::at_home(home, 1));
+            crate::inplace::title_memory_section_gone(section);
+            windows_sys::Win32::Foundation::CloseHandle(section as _);
+        }
+    }
 
     /// Only the title's 32-bit memory is asked for.
     #[test]
