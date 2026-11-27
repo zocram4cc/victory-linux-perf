@@ -79,8 +79,10 @@ Adaptations (all deliberate, none change memo semantics):
    is title table memory, so the read is within mapped title memory
    either way. The residual difference from our pre-port code: with the
    switch on, a direct entry whose handle falls outside the bound heaps
-   now reads 32 title bytes before `heap_of` says no — scarlett's runs
-   with this exact order found no such fault in capture runs.
+   now reads 32 title bytes before `heap_of` says no. Not verified: no
+   capture run has exercised a direct entry outside the bound heaps with
+   `VICTORY_TABLE_MEMO=1`; if such an entry exists, the read is into
+   whatever title memory the address names.
 Test: `cargo xwin check --target x86_64-pc-windows-msvc -p victory-gpu -p victory-shader --all-targets` → RC=0, 21 warnings (baseline unchanged).
 Test: `cargo xwin check --target x86_64-pc-windows-msvc -p victory-gpu --all-targets --features diagnostics` → RC=0 (the +1 warning vs default is pre-existing, `replay/play/look.rs:466`).
 Test: `cargo test -p victory-shader` → 213 passed; 0 failed; 2 ignored (RC=0).
