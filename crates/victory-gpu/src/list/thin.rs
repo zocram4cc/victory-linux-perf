@@ -156,7 +156,7 @@ impl Front {
             if spread_on() {
                 recording.ready_since_ns.store(now_ns(), Relaxed);
             }
-            held(&READY).push_back(recording.clone());
+            held(&READY).push(recording.clone());
             WORK.notify_one();
         }
     }
@@ -178,8 +178,41 @@ impl Front {
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings with words to translate: those of submitted lists first
+/// (`VICTORY_LIST_URGENT`), then the others, each in the order they came.
+static READY: Mutex<Ready> = Mutex::new(Ready { urgent: VecDeque::new(), other: VecDeque::new() });
+
+struct Ready {
+    urgent: VecDeque<Arc<Recording>>,
+    other: VecDeque<Arc<Recording>>,
+}
+
+impl Ready {
+    fn push(&mut self, recording: Arc<Recording>) {
+        if recording.urgent.load(Relaxed) { &mut self.urgent } else { &mut self.other }.push_back(recording);
+    }
+
+    fn pop(&mut self) -> Option<Arc<Recording>> {
+        self.urgent.pop_front().or_else(|| self.other.pop_front())
+    }
+
+    /// A submitted recording waiting among the others goes behind the
+    /// submitted ones.
+    fn hurry(&mut self, recording: &Arc<Recording>) {
+        if let Some(i) = self.other.iter().position(|r| Arc::ptr_eq(r, recording)) {
+            let r = self.other.remove(i).unwrap();
+            self.urgent.push_back(r);
+        }
+    }
+}
+
+/// Whether the lists of a submission are translated before lists not
+/// submitted yet (`VICTORY_LIST_URGENT=1`; may change with `VICTORY_AB`).
+fn urgent_on() -> bool {
+    static BIT: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| crate::ab::bit("VICTORY_LIST_URGENT"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switch::on("VICTORY_LIST_URGENT"));
+    BIT.map_or(*ON, crate::ab::on)
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -219,6 +252,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Submitted while `VICTORY_LIST_URGENT` was on: its words go first.
+    urgent: AtomicBool,
     /// `VICTORY_LANE_SPREAD` (nanoseconds from [`now_ns`]; 0: not yet): when
     /// it last went to [`READY`], when the title closed it, when it was last
     /// submitted, and when its translation reached the end; what its chunks
@@ -255,6 +290,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
             ready_since_ns: AtomicU64::new(0),
             title_closed_ns: AtomicU64::new(0),
             submitted_ns: AtomicU64::new(0),
@@ -374,7 +410,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.pop() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -401,12 +437,18 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
+    let urgent = urgent_on();
+    let recordings: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            if urgent {
+                if let Some(r) = &front.recording {
+                    r.urgent.store(true, Relaxed);
+                }
+            }
             front.close();
             front.submitted = true;
             let recording = front.recording.clone();
@@ -417,7 +459,12 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             }
             recording
         })
-        .collect()
+        .collect();
+    if urgent {
+        let mut ready = held(&READY);
+        recordings.iter().for_each(|r| ready.hurry(r));
+    }
+    recordings
 }
 
 /// For the frame-rate line.
@@ -1101,5 +1148,22 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A list the title submits is translated before lists not submitted yet,
+    /// even those that were waiting longer; among each, first come first.
+    #[test]
+    fn submitted_lists_go_first() {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|_| Arc::new(Recording::new(0)));
+        let mut ready = Ready { urgent: VecDeque::new(), other: VecDeque::new() };
+        [&a, &b, &c].into_iter().for_each(|r| ready.push(r.clone()));
+        b.urgent.store(true, Relaxed);
+        ready.hurry(&b);
+        d.urgent.store(true, Relaxed);
+        ready.push(d.clone());
+        let order: Vec<_> = std::iter::from_fn(|| ready.pop()).collect();
+        let want = [&b, &d, &a, &c];
+        assert_eq!(order.len(), want.len());
+        assert!(order.iter().zip(want).all(|(got, want)| Arc::ptr_eq(got, want)), "order {:?}", order.iter().map(|r| [&a, &b, &c, &d].iter().position(|x| Arc::ptr_eq(x, r))).collect::<Vec<_>>());
     }
 }
