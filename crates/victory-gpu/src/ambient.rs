@@ -180,9 +180,39 @@ fn parse(set: &str) -> Set {
     }
 }
 
-fn set() -> Set {
+/// Live override for the ambient estimate level (`u32::MAX`: the
+/// environment's), set from the panel's menu.
+static LIVE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn env_set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+}
+
+fn set() -> Set {
+    let bits = LIVE_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    if bits != u32::MAX {
+        let level = f32::from_bits(bits);
+        return if level > 0.0 { Set::Estimate(level) } else { Set::Off };
+    }
+    env_set()
+}
+
+/// Active ambient level (`None` when off), reflecting any live override.
+pub(crate) fn current_level() -> Option<f32> {
+    match set() {
+        Set::Off => None,
+        Set::Estimate(level) | Set::Constant(level) => Some(level),
+    }
+}
+
+/// Live override for the ambient estimate multiplier (clamped `0.0..=4.0`;
+/// `0.0` turns ambient off on the next frame).
+pub(crate) fn set_live_level(level: f32) {
+    if !level.is_finite() {
+        return;
+    }
+    LIVE_LEVEL.store(level.clamp(0.0, 4.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections): set,
