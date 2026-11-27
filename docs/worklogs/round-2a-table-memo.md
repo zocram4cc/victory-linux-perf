@@ -65,6 +65,22 @@ Adaptations (all deliberate, none change memo semantics):
    for Srv, as before).
 6. No `LIST_HOLD`: its `batch.now` lives in `make_listed_batched`/`CopyBatch`
    (row 2, `list_batch`), absent from our tree — second commit dropped.
+7. `entry_begin` reads the 32 descriptor bytes at `handle` before
+   `table_entry_whole` runs `heap_of` — scarlett's order, kept verbatim.
+   Safe for the same reason her tree's is: `handle` lies in the title's
+   own table memory, which the title itself reads (it authored the table),
+   so a table root the title set names mapped title memory. This tree
+   already reads the same handle space unchecked before any heap check —
+   the `RecordHash` loop, `record_at` and `crate::descriptor::view(handle)`
+   in `tables` all read raw slots at `table + k*32` under only the
+   group-level span check. Not reordered behind `heap_of` because: (a)
+   port fidelity — the memo's observable order of reads (verify mode
+   counts against it) then diverges from scarlett's, and (b) the address
+   is title table memory, so the read is within mapped title memory
+   either way. The residual difference from our pre-port code: with the
+   switch on, a direct entry whose handle falls outside the bound heaps
+   now reads 32 title bytes before `heap_of` says no — scarlett's runs
+   with this exact order found no such fault in capture runs.
 Test: `cargo xwin check --target x86_64-pc-windows-msvc -p victory-gpu -p victory-shader --all-targets` → RC=0, 21 warnings (baseline unchanged).
 Test: `cargo xwin check --target x86_64-pc-windows-msvc -p victory-gpu --all-targets --features diagnostics` → RC=0 (the +1 warning vs default is pre-existing, `replay/play/look.rs:466`).
 Test: `cargo test -p victory-shader` → 213 passed; 0 failed; 2 ignored (RC=0).
