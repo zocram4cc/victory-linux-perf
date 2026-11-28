@@ -5006,6 +5006,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = self.own_begin(list, spans::Own::Sends);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -5112,6 +5114,8 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0, work.ring_size());
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    self.own_end(list, stamp);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5197,6 +5201,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = self.own_begin(list, spans::Own::Compares);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -5226,6 +5232,8 @@ impl Host {
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[2].fetch_add(u64::from(pass.span.pieces), Ordering::Relaxed);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    self.own_end(list, stamp);
                     list.Close()?;
                     list.cast()
                 })()

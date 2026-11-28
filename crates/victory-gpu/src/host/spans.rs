@@ -145,6 +145,124 @@ impl Host {
     }
 }
 
+/// Our own lists timed by the card (with `VICTORY_CARD_SPANS=1`): what goes
+/// up to copies in the card's memory before a submission, and their compare
+/// after it. The rest of the card's working time is the title's lists.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+pub(crate) enum Own {
+    Sends = 0,
+    Compares = 1,
+}
+
+/// Lists of each kind stamped before a slot is read and used again.
+#[cfg(feature = "diagnostics")]
+const OWN: u32 = 4096;
+
+#[cfg(feature = "diagnostics")]
+struct OwnStamps {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    data: usize,
+    ticks_per_ms: f64,
+    next: [u32; 2],
+    /// Lists and card ticks per kind since the last line.
+    sums: [(u64, u64); 2],
+}
+
+// SAFETY: free-threaded objects and a mapping only read behind a lock.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for OwnStamps {}
+
+#[cfg(feature = "diagnostics")]
+static OWN_MADE: Mutex<Option<Option<OwnStamps>>> = Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+impl Host {
+    /// A stamp at the beginning of our list of `kind`, if stamps are asked
+    /// for: the slot to end it with ([`Host::own_end`]).
+    ///
+    /// # Safety
+    /// An open list of ours on the drawing queue.
+    pub(super) unsafe fn own_begin(&self, list: &ID3D12GraphicsCommandList, kind: Own) -> Option<u32> {
+        if !on() {
+            return None;
+        }
+        let mut made = OWN_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let own = made
+            .get_or_insert_with(|| {
+                self.make_own()
+                    .inspect_err(|e| tracing::warn!(error = %e, "no stamps around our own lists"))
+                    .ok()
+            })
+            .as_mut()?;
+        let k = kind as usize;
+        let slot = k as u32 * OWN + own.next[k];
+        own.next[k] = (own.next[k] + 1) % OWN;
+        // The stamps of the list that had this slot, that many lists ago:
+        // long done.
+        // SAFETY: inside the mapping; written by the card at whole words.
+        let (start, end) = unsafe {
+            let at = (own.data as *mut u64).add(2 * slot as usize);
+            let read = (at.read_volatile(), at.add(1).read_volatile());
+            at.write_volatile(0);
+            at.add(1).write_volatile(0);
+            read
+        };
+        if start != 0 && end >= start {
+            own.sums[k].0 += 1;
+            own.sums[k].1 += end - start;
+        }
+        // SAFETY: the caller's; our heap.
+        unsafe { list.EndQuery(&own.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot) };
+        Some(slot)
+    }
+
+    /// The stamp at the end of the list [`Host::own_begin`] gave `slot` for.
+    ///
+    /// # Safety
+    /// The same open list.
+    pub(super) unsafe fn own_end(&self, list: &ID3D12GraphicsCommandList, slot: Option<u32>) {
+        let Some(slot) = slot else {
+            return;
+        };
+        let made = OWN_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(own)) = made.as_ref() else {
+            return;
+        };
+        // SAFETY: the caller's; our heap and read-back buffer.
+        unsafe {
+            list.EndQuery(&own.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot + 1);
+            list.ResolveQueryData(&own.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * slot, 2, &own.back, u64::from(slot) * 16);
+        }
+    }
+
+    fn make_own(&self) -> windows::core::Result<OwnStamps> {
+        let count = 2 * OWN;
+        // SAFETY: plain object creation.
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            self.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * count, NodeMask: 0 },
+                &mut heap,
+            )?;
+            let heap = heap.ok_or_else(windows::core::Error::empty)?;
+            let back = self.read_back_buffer(16 * u64::from(count)).ok_or_else(windows::core::Error::empty)?;
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data))?;
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * count as usize);
+            Ok(OwnStamps {
+                heap,
+                back,
+                data: data as usize,
+                ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
+                next: [0; 2],
+                sums: [(0, 0); 2],
+            })
+        }
+    }
+}
+
 /// The GPU timestamps the title was given since the last frame-rate line:
 /// how many, how often a later one was 1 ms or more after the one before
 /// (written with another submission), and where the first few lie.
@@ -193,6 +311,19 @@ pub(super) fn line(frames: f64) {
             );
         }
         (s.0, s.1) = (0, 0);
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(Some(own)) = OWN_MADE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let [sends, compares] = std::mem::take(&mut own.sums);
+        let ms = |ticks: u64| ticks as f64 / own.ticks_per_ms / frames;
+        tracing::info!(
+            "our own lists by the card's stamps per frame: sends and hashes before submissions {:.2} ms in {:.1} lists, \
+             compares after them {:.2} ms in {:.1} lists",
+            ms(sends.1),
+            sends.0 as f64 / frames,
+            ms(compares.1),
+            compares.0 as f64 / frames
+        );
     }
     let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(spans)) = made.as_mut() else {
