@@ -9777,9 +9777,10 @@ fn refresh_ranges() -> bool {
 /// thread waits for it with the other threads idle (timeline sc-tl1: 5 ms a
 /// frame waiting for helpers, helpers busy 2 of 4 on average).
 fn refresh_big_first() -> bool {
+    static BIT: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| crate::ab::bit("VICTORY_REFRESH_BIG_FIRST"));
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("VICTORY_REFRESH_BIG_FIRST").is_some_and(|v| v == "1"));
-    *ON
+    BIT.map_or(*ON, crate::ab::on)
 }
 
 /// Adds `[from, to)` to `ranges` (disjoint, in order): joined with those it
