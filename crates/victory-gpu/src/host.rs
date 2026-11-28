@@ -3104,6 +3104,36 @@ fn late_exact() -> bool {
     late_stage() > 1
 }
 
+/// Whether a present is sent the old way, the frame's flights settled
+/// first, while [`late_free_present`] is on (with the relay, as the
+/// launcher has it): `VICTORY_SETTLE_PRESENT=1`; off unless set. dakisback2
+/// 899f5f5 has it on by default: with the next frame's submissions running
+/// on the card beside the last frame's, behind a present sent ahead, they
+/// saw one-frame stretched character polygons in 20 and more frames of
+/// every three minutes, and none in 1,597 frames watched with the present
+/// settled, at a better frame rate in a room of theirs (about 17 fps; the
+/// GPU waited 18 ms a frame against 33). [`PRESENTS_SETTLED`] counts.
+fn settle_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SETTLE_PRESENT"))
+}
+
+/// Presents sent with the flights settled ([`settle_present`]).
+static PRESENTS_SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the depth plane is drawn from its twin where the list uses it,
+/// not when the list closes: `VICTORY_PLANE_INLINE=1`; off unless set
+/// (dakisback2 0024b1e, for the glass's depth). Without it a use of the
+/// plane in the list that wrote its twin sees the plane as it was
+/// (`resource::PLANES[2]` counts those). [`PLANES_INLINE`] counts the passes.
+pub(crate) fn plane_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLANE_INLINE"))
+}
+
+/// Depth plane passes run in the middle of a list ([`plane_inline`]).
+pub(crate) static PLANES_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Stage 3 of [`late`] (`VICTORY_LATE_WAIT=3`: stage 2, and the present is
 /// no longer a point where flights are settled). The copy to the back
 /// buffer is sent as a flight of its own (`Host::execute_own`, a list of
@@ -3118,19 +3148,6 @@ fn late_exact() -> bool {
 /// or listed is presented the old way. Once every second and a half a
 /// submission settles the flights all the same, for the sweep that lets
 /// idle host objects go (it needs nothing in the air).
-/// Whether the depth plane is drawn from its twin where the list uses it,
-/// not when the list closes: `VICTORY_PLANE_INLINE=1`; off unless set
-/// (dakisback2 0024b1e, for the glass's depth). Without it a use of the
-/// plane in the list that wrote its twin sees the plane as it was
-/// (`resource::PLANES[2]` counts those). [`PLANES_INLINE`] counts the passes.
-pub(crate) fn plane_inline() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLANE_INLINE"))
-}
-
-/// Depth plane passes run in the middle of a list ([`plane_inline`]).
-pub(crate) static PLANES_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
@@ -4176,7 +4193,8 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                if card_steps::stage() > 0 {
+                // (`VICTORY_STEPS_TIGHT`: always, for the relay's guards.)
+                if card_steps::stage() > 0 || card_steps::tight() {
                     line.landing = card_steps::writers(&items);
                 }
                 break Ok(items);
@@ -10204,7 +10222,14 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            let settled = late_free_present() && settle_present();
+            if settled {
+                let n = PRESENTS_SETTLED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() && n >= 1024 {
+                    tracing::info!(presents = n, "a present waits for the frame's flights (VICTORY_SETTLE_PRESENT)");
+                }
+            }
+            let slot = if late_free_present() && !settled && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;

@@ -172,8 +172,36 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     out
 }
 
-/// The destinations of copies done here that have not landed.
+/// Whether the guards of card steps and of the relay look at everything the
+/// flights in the air or landing write, not only at the copies done on the
+/// card, and a copy at its place stops a plan whose CPU steps would read
+/// title memory it leaves out (`VICTORY_STEPS_TIGHT=1`; off unless set;
+/// dakisback2 899f5f5). [`TIGHT_REFUSED`] counts the plans it refused.
+pub(super) fn tight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STEPS_TIGHT"))
+}
+
+/// Plans refused by what [`tight`] adds.
+pub(super) static TIGHT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tight_refused(why: &'static str) -> &'static str {
+    let n = TIGHT_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::info!(refused = n, why, "card steps: a plan refused (VICTORY_STEPS_TIGHT)");
+    }
+    why
+}
+
+/// The destinations of copies done here that have not landed; with
+/// [`tight`], all that flights landing and in the air write, the oldest
+/// first.
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
+    if tight() {
+        let mut out: Vec<Writer> = line.landing.iter().map(|w| Writer { shadow: w.shadow.clone(), ..*w }).collect();
+        out.extend(writers(&line.line));
+        return out;
+    }
     if stage() < 2 {
         return Vec::new();
     }
@@ -197,11 +225,21 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     }
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+            // (With [`tight`] the writers are not all copies: a refresh meets
+            // one through another host copy, or a copy on the card; the
+            // CPU's reads meet copies.)
+            Step::Refresh(shadow, at, len) => copies.iter().any(|w| {
+                w.from < *at + *len
+                    && *at < w.to
+                    && match &w.shadow {
+                        Some(s) => !Arc::ptr_eq(s, shadow),
+                        None => !tight() || w.copy,
+                    }
+            }),
+            Step::Host(_, (from, to)) => copies.iter().any(|w| (!tight() || w.copy) && w.from < *to && *from < w.to),
+            Step::Plane((at, len), _) => {
+                copies.iter().any(|w| (!tight() || w.copy) && w.from < at.saturating_add(*len) && *at < w.to)
+            }
             _ => false,
         })
     })
@@ -218,8 +256,12 @@ enum Does {
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
-    /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// A copy that its list does on the card ([`place`]). With [`tight`]:
+    /// `waits_yes`, it reads `src` on the CPU while a flight may write it;
+    /// `waits_readers`, a flight may write `src` or `dst`, so title memory
+    /// at `dst` is not written; `from_cpu`, it reads `src` from title
+    /// memory on the CPU. (False without it.)
+    Placed { dst: usize, src: usize, len: usize, waits_yes: bool, waits_readers: bool, from_cpu: bool },
     /// Anything, anywhere.
     Run,
 }
@@ -269,6 +311,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::Placed { waits_yes: true, .. } => return Err(tight_refused("a copy at its place reads what a flight writes")),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
@@ -310,19 +353,41 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
+    // ([`tight`]) A copy at its place whose source or destination a flight
+    // may write leaves title memory at its destination as it was: a CPU
+    // step not taken that reads it would read stale bytes.
+    let mut unwritten: Vec<(usize, usize)> = Vec::new();
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
-            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
-        {
-            let (to, from) = ((dst, dst + len), (src, src + len));
-            let in_the_way = |i: usize| {
-                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
-            };
-            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
-            *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
-                return Err(BEHIND_PLACED);
+        if let Does::Placed { dst, src, len, waits_readers, .. } = *d {
+            if waits_readers {
+                unwritten.push((dst, dst + len));
             }
+            if touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)) {
+                let (to, from) = ((dst, dst + len), (src, src + len));
+                let in_the_way = |i: usize| {
+                    reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                };
+                let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
+                *behind = found.map(|i| (p, i));
+                if !by_order || found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
+            }
+        }
+    }
+    if !unwritten.is_empty() {
+        join_ranges(&mut unwritten, []);
+        let reads_unwritten = does.iter().enumerate().any(|(i, d)| {
+            !taken[i]
+                && match *d {
+                    Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => touched(&unwritten, (src, src + len)),
+                    Does::Read { from, to, .. } => touched(&unwritten, (from, to)),
+                    Does::Placed { src, len, from_cpu: true, .. } => touched(&unwritten, (src, src + len)),
+                    _ => false,
+                }
+        });
+        if reads_unwritten {
+            return Err(tight_refused("a CPU step reads what a copy at its place left out of title memory"));
         }
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
@@ -453,7 +518,17 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => {
+                    let waits = if tight() { Some(p.waits(written)) } else { None };
+                    Does::Placed {
+                        dst: p.dst,
+                        src: p.src,
+                        len: p.len,
+                        waits_yes: matches!(waits, Some(place::Waits::Yes)),
+                        waits_readers: matches!(waits, Some(place::Waits::ForReaders)),
+                        from_cpu: tight() && p.from_cpu(),
+                    }
+                }
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -562,7 +637,16 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // (With [`tight`]: and the shader read states, which a destination
+    // read as a view needs.)
+    let constants = if tight() {
+        source
+            | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+    } else {
+        source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+    };
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -1279,7 +1363,7 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, waits_yes: false, waits_readers: false, from_cpu: false };
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1296,6 +1380,14 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+        // (`VICTORY_STEPS_TIGHT`) One that reads what a flight writes on the
+        // CPU refuses; one that leaves its destination out of title memory
+        // refuses a CPU step not taken that reads it.
+        let yes = Does::Placed { dst: 2000, src: 3000, len: 64, waits_yes: true, waits_readers: false, from_cpu: true };
+        assert!(plan(&[fill(5000, 64, true), yes], 2, true, &mut None).is_err());
+        let readers = Does::Placed { dst: 2000, src: 3000, len: 64, waits_yes: false, waits_readers: true, from_cpu: false };
+        assert!(plan(&[fill(5000, 64, true), readers, fill(2016, 16, false)], 2, true, &mut None).is_err());
+        assert!(plan(&[fill(5000, 64, true), readers, fill(6000, 16, false)], 2, true, &mut None).is_ok());
     }
 
     /// Whatever the steps, done level by level (in a level every read
