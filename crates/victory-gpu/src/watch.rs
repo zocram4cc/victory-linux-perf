@@ -69,6 +69,7 @@ impl Shard {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
+        PAGE_MAX[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -2095,6 +2096,38 @@ pub(crate) fn textures_join() -> bool {
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+/// For each page (by its number modulo the table's length): the newest
+/// asking that noted a write of it ([`Shard::note`]), never less than a
+/// note there is. Read without a lock ([`clean_fast`]).
+static PAGE_MAX: [std::sync::atomic::AtomicU64; PAGE_MAX_MASK + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; PAGE_MAX_MASK + 1];
+const PAGE_MAX_MASK: usize = (1 << 16) - 1;
+
+/// `VICTORY_CLEAN_FAST=1` (off by default; A/B-able by that name; `verify`:
+/// both answers, the journal's given, a line if they ever differ):
+/// [`nothing_new`] answers "nothing new" from [`PAGE_MAX`] when no page of the
+/// range was noted written after the copy took it, without walking the
+/// journal's notes. After Some1sm/clankerVI 20836ba87 (lock-free PAGE_MAX)
+/// and Marvis 19533398f (clean copies skipped).
+fn clean_fast() -> (bool, bool) {
+    static MODE: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| match std::env::var("VICTORY_CLEAN_FAST").as_deref() {
+        Ok("1") => (true, false),
+        Ok("verify") => (true, true),
+        _ => (false, false),
+    });
+    #[cfg(test)]
+    if CLEAN_FAST_IN_TEST.get() {
+        return (true, true);
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_CLEAN_FAST") {
+        return (on, on && MODE.1);
+    }
+    *MODE
+}
+
+/// Answers of [`nothing_new`]'s fast path ([`clean_fast`]): given, and in
+/// verify mode those the journal did not confirm.
+static CLEAN_FAST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
@@ -2113,8 +2146,34 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+        return false;
+    }
+    let slow = || j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
+    let (fast, verify) = clean_fast();
+    // (Verify mode: the journal first. Notes only go up, so a write it holds is
+    // in `PAGE_MAX` when that is read after it; one noted meanwhile is no
+    // difference.)
+    let first_slow = verify.then(slow);
+    if fast
+        && taken.iter().enumerate().all(|(k, &at)| {
+            PAGE_MAX[(first + k) & PAGE_MAX_MASK].load(std::sync::atomic::Ordering::Acquire) <= at.max(ranged)
+        })
+    {
+        let given = CLEAN_FAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if given.is_power_of_two() && given >= 1 << 12 {
+            tracing::info!(given, verified = verify, differing = CLEAN_FAST[1].load(std::sync::atomic::Ordering::Relaxed), "VICTORY_CLEAN_FAST: answers 'nothing new' without the journal's notes, since the start");
+        }
+        if first_slow == Some(false) {
+            let n = CLEAN_FAST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::error!(start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), n, "VICTORY_CLEAN_FAST: said nothing new where the journal has a newer write");
+            }
+            return false;
+        }
+        return true;
+    }
+    first_slow.unwrap_or_else(slow)
 }
 
 impl Tracked {
@@ -2264,6 +2323,8 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`clean_fast`] (in verify mode), for what this thread does.
+    pub(crate) static CLEAN_FAST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`one_wave`], for what this thread does.
     pub(crate) static ONE_WAVE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -5859,6 +5920,40 @@ mod tests {
         assert_eq!(alone_found, Some(true), "the range alone is asked, its write found");
         assert_eq!(texture_found, Some(true), "the texture near a buffer joins");
         assert!(!lone_held, "a lone texture is left to its own asking");
+    }
+
+    /// `VICTORY_CLEAN_FAST`: "nothing new" from the pages' latest writes, without
+    /// the journal's notes, for a copy taken after them; a page written since is
+    /// not clean, and the journal agrees with every fast answer.
+    #[test]
+    fn clean_fast_agrees_with_the_journal() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: usize = 1 << 20;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * MIB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let a = p.next_multiple_of(MIB);
+        let range = (a, a + 4 * PAGE);
+        CLEAN_FAST_IN_TEST.set(true);
+        let (given, differing) = (CLEAN_FAST[0].load(Relaxed), CLEAN_FAST[1].load(Relaxed));
+        // SAFETY: committed pages of ours.
+        unsafe { ((a + PAGE + 8) as *mut u8).write(1) };
+        ask_once(&[range, (a + 8 * PAGE, a + 9 * PAGE)], &[]);
+        let (now, _) = asked(range.0, range.1).expect("asked");
+        let copied = vec![now; 4];
+        let clean = nothing_new(range.0, range.1, a / PAGE, &copied, 0);
+        ask_once_end();
+        // SAFETY: as above.
+        unsafe { ((a + 2 * PAGE + 8) as *mut u8).write(1) };
+        ask_once(&[range, (a + 8 * PAGE, a + 9 * PAGE)], &[]);
+        let written = nothing_new(range.0, range.1, a / PAGE, &copied, 0);
+        ask_once_end();
+        CLEAN_FAST_IN_TEST.set(false);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        assert!(clean && CLEAN_FAST[0].load(Relaxed) > given, "a copy taken after the writes is clean, by the fast path");
+        assert!(!written, "a page written since is not clean");
+        assert_eq!(CLEAN_FAST[1].load(Relaxed), differing, "the journal agrees with every fast answer");
     }
 
     /// `VICTORY_ASK_TEXTURES`: a texture's range near a buffer's is asked about with it, in the
