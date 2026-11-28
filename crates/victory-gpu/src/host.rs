@@ -1311,6 +1311,11 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Set when the depth plane's pass ran in the middle of the list
+    /// ([`plane_inline`]) and left a pipeline, heaps and a target of ours
+    /// set: taken by [`HostList::take_plane_clobbered`], after which the
+    /// draw state is set again (`draw::State::replay`).
+    plane_clobbered: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<(Mutex<(ID3D12CommandAllocator, u64)>, ID3D12GraphicsCommandList)>>,
@@ -3113,6 +3118,19 @@ fn late_exact() -> bool {
 /// or listed is presented the old way. Once every second and a half a
 /// submission settles the flights all the same, for the sweep that lets
 /// idle host objects go (it needs nothing in the air).
+/// Whether the depth plane is drawn from its twin where the list uses it,
+/// not when the list closes: `VICTORY_PLANE_INLINE=1`; off unless set
+/// (dakisback2 0024b1e, for the glass's depth). Without it a use of the
+/// plane in the list that wrote its twin sees the plane as it was
+/// (`resource::PLANES[2]` counts those). [`PLANES_INLINE`] counts the passes.
+pub(crate) fn plane_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLANE_INLINE"))
+}
+
+/// Depth plane passes run in the middle of a list ([`plane_inline`]).
+pub(crate) static PLANES_INLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
@@ -4824,6 +4842,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                plane_clobbered: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pooled_preludes: Mutex::default(),
                 pipelines,
@@ -7175,6 +7194,7 @@ impl HostList {
         self.has_placed.store(false, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7365,13 +7385,21 @@ impl HostList {
         // still recording the title's commands cannot take. This use sees
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
+        // (`VICTORY_PLANE_INLINE=1`: the pass runs here, and the draw state
+        // is set again before the next draw or dispatch.)
+        let inline = copy && !colour && twin.plane.is_some() && plane_inline();
+        if copy && !colour && twin.plane.is_some() && !inline {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
         drop(twins);
         if copy {
             self.twin_copy(&depth, &twin, colour);
+            if inline {
+                self.pass_plane(&depth, &twin);
+                self.plane_clobbered.store(true, Ordering::Relaxed);
+                PLANES_INLINE.fetch_add(1, Ordering::Relaxed);
+            }
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -7380,6 +7408,13 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// Whether a pass of the depth plane ran in the middle of this list
+    /// since the last call ([`plane_inline`]): the caller sets its draw
+    /// state again.
+    pub(crate) fn take_plane_clobbered(&self) -> bool {
+        self.plane_clobbered.load(Ordering::Relaxed) && self.plane_clobbered.swap(false, Ordering::Relaxed)
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -9982,13 +10017,14 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass, {} passes where the list used them (VICTORY_PLANE_INLINE)",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),
                     crate::resource::TWINS[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
+                    crate::resource::PLANES[2].load(Ordering::Relaxed),
+                    PLANES_INLINE.load(Ordering::Relaxed)
                 ),
                 making = crate::pipeline::making(),
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),

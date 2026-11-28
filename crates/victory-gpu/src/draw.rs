@@ -2059,6 +2059,12 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        // (`VICTORY_PLANE_INLINE`) The depth target's twin first, so that a
+        // pass of its plane runs before the draw state is set.
+        let inline = crate::host::plane_inline() && self.depth != 0;
+        if inline {
+            list.twin_use(self.depth as This, false, self.depth_state != DEPTH_READ);
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -2110,7 +2116,9 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            if !inline {
+                list.twin_use(self.depth as This, false, true);
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -2260,6 +2268,11 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // (`VICTORY_PLANE_INLINE`) A pass of a depth plane ran since the
+        // draw state was set: it is set again.
+        if list.take_plane_clobbered() {
+            self.replay(list);
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2552,6 +2565,13 @@ impl State {
                     return false;
                 }
             }
+        }
+        // A pass of a depth plane ran while the views were made: the draw
+        // state again, and the binding once more (the twin is current now,
+        // so no pass runs the second time).
+        if list.take_plane_clobbered() {
+            self.replay(list);
+            return self.bind(list, p, compute);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
