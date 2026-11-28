@@ -1341,6 +1341,9 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// The buffer between copies within one buffer that the list keeps,
+    /// and its bytes (`VICTORY_BETWEEN_REUSE`, `place::between_reuse`).
+    place_between: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -4870,6 +4873,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
+                place_between: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 has_placed: std::sync::atomic::AtomicBool::new(false),

@@ -250,7 +250,9 @@ impl HostList {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
+                    let reused = between_reuse();
+                    let between = if reused { self.between_reused(host, len as u64) } else { self.between(host, len as u64) };
+                    let Some(between) = between else {
                         return false;
                     };
                     unsafe {
@@ -258,6 +260,11 @@ impl HostList {
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        // (Reused: back to the common state, from which
+                        // the next copy into it in this list starts.)
+                        if reused {
+                            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                        }
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
@@ -406,6 +413,31 @@ impl HostList {
         Some(between)
     }
 
+    /// [`HostList::between`] for a copy within one buffer, with
+    /// [`between_reuse`]: the list's own, kept across its recordings and
+    /// made again, twice as large, when a copy needs more.
+    fn between_reused(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+        let needed = len.max(64 << 10).next_multiple_of(1 << 16);
+        let mut slot = self.place_between.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, room)) = &*slot
+            && *room >= needed
+        {
+            BETWEEN_REUSED[0].fetch_add(1, Ordering::Relaxed);
+            return Some(buffer.clone());
+        }
+        let room = slot.as_ref().map_or(0, |(_, room)| *room).saturating_mul(2).max(needed);
+        let buffer = host.uav_buffer(room)?;
+        name(&buffer, || format!("bytes between copies, kept {room:#x}"));
+        let made = BETWEEN_REUSED[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if made <= 4 || made.is_power_of_two() {
+            tracing::info!(made, bytes = room, reused = BETWEEN_REUSED[0].load(Ordering::Relaxed), "a list's buffer between copies made (VICTORY_BETWEEN_REUSE)");
+        }
+        if let Some((old, _)) = slot.replace((buffer.clone(), room)) {
+            self.keep(&old);
+        }
+        Some(buffer)
+    }
+
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
@@ -414,6 +446,19 @@ impl HostList {
         Some(buffer)
     }
 }
+
+/// Whether a list keeps one buffer between copies within one buffer, not a
+/// new one on the card for each such copy (`VICTORY_BETWEEN_REUSE=1`; off
+/// unless set; dakisback2 376d59d: committed memory made and let go at
+/// every copy). [`BETWEEN_REUSED`] counts.
+fn between_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BETWEEN_REUSE"))
+}
+
+/// With [`between_reuse`]: copies that reused a list's buffer, and buffers
+/// made for it.
+pub(crate) static BETWEEN_REUSED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
 mod tests {
