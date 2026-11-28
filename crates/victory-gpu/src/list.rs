@@ -922,6 +922,48 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Makes a batch of host barriers valid for one `ResourceBarrier` call.
+///
+/// Whole-texture state tracking turns per-subresource transitions into
+/// all-subresource barriers, and D3D12 allows one transition of a subresource
+/// in a call (`RESOURCE_BARRIER_DUPLICATE_SUBRESOURCE_TRANSITIONS`), and none
+/// whose states are the same. Several transitions of one resource in a batch
+/// become one, from the first state to the last; one that ends where it began
+/// is a UAV barrier on that resource if the state is unordered access (unless
+/// the batch has one already), and dropped otherwise.
+#[cfg(windows)]
+fn collapse_transitions(barriers: Vec<Barrier>) -> Vec<Barrier> {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+    for b in barriers {
+        if b.kind == 0
+            && let Some(existing) = host.iter_mut().find(|h| h.kind == 0 && h.first == b.first)
+        {
+            existing.last = b.last;
+            continue;
+        }
+        host.push(b);
+    }
+    let mut i = 0;
+    while i < host.len() {
+        let b = host[i];
+        if b.kind == 0 && (b.second >> 32) as u32 == b.last as u32 {
+            if b.last as u32 == UNORDERED_ACCESS {
+                let already = host.iter().any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first));
+                if !already {
+                    host[i] = Barrier { kind: 2, flags: 0, first: b.first, second: 0, last: 0 };
+                    i += 1;
+                    continue;
+                }
+            }
+            host.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+    host
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -933,10 +975,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host = collapse_transitions(barriers.iter().filter_map(|b| host_barrier(list, b)).collect());
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -2800,5 +2839,31 @@ mod tests {
         assert!(sync_flags_need_uav(0xc380)); // GL2_WB|GL2_INV|GL1_INV|VCACHE_INV|KCACHE_INV
         assert!(sync_flags_need_uav(0xc3c0)); // 0xc380 | PFP_SYNC_ME
         assert!(sync_flags_need_uav(0x8000_0000)); // IDLE
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_has_one_transition_a_texture_and_none_that_end_where_they_began() {
+        let (a, b) = (0x1000 as This, 0x2000 as This);
+        // `second` holds the state before in its high half (all subresources below).
+        let transition = |texture: This, before: u64, after: u64| Barrier { kind: 0, flags: 0, first: texture, second: 0xffff_ffff | before << 32, last: after };
+        let shape = |batch: &[Barrier]| batch.iter().map(|b| (b.kind, b.first as usize, b.second >> 32, b.last)).collect::<Vec<_>>();
+
+        // Two steps of one texture are one, from the first state to the last.
+        let out = collapse_transitions(vec![transition(a, 1, 2), transition(b, 4, 5), transition(a, 2, 3)]);
+        assert_eq!(shape(&out), [(0, 0x1000, 1, 3), (0, 0x2000, 4, 5)]);
+
+        // A round trip is dropped, but in unordered access it is a UAV barrier on the texture.
+        let out = collapse_transitions(vec![transition(a, 2, 3), transition(a, 3, 2), transition(b, 8, 9), transition(b, 9, 8)]);
+        assert_eq!(shape(&out), [(2, 0x2000, 0, 0)]);
+
+        // Not twice if the batch has the all-resources barrier already.
+        let out = collapse_transitions(vec![UAV_BARRIER, transition(b, 8, 9), transition(b, 9, 8)]);
+        assert_eq!(shape(&out), [(2, 0, 0, 0)]);
+
+        // Other kinds are left as they are.
+        let alias = Barrier { kind: 1, flags: 0, first: a, second: b as u64, last: 0 };
+        let out = collapse_transitions(vec![alias, alias]);
+        assert_eq!(out.len(), 2);
     }
 }
