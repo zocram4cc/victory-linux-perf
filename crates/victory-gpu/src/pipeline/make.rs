@@ -637,7 +637,15 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+/// General workers wait here. One entry wakes one of them (the queue and the
+/// wait share `QUEUE`'s lock, so an entry pushed while every worker is busy is
+/// found by the next `pop`, not lost), where a wake of all 16 per pipeline
+/// made every one of them take the lock to find nothing.
+static AVAILABLE_GENERAL: Condvar = Condvar::new();
+/// The workers that make passes over the screen alone wait here, so a wake
+/// for any other pipeline never lands on one of them (which would leave the
+/// pipeline to nobody).
+static AVAILABLE_SCREEN: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -662,9 +670,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        if priority == REQUESTED && (p.wait_for_head_map || (p.screen && screens_first())) {
+            // In the screen queue: a screen worker takes it, or a general one.
+            AVAILABLE_SCREEN.notify_one();
+        }
+        AVAILABLE_GENERAL.notify_one();
     }
 }
 
@@ -673,11 +683,12 @@ const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool, slow_limit: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let wake = if screens_only { &AVAILABLE_SCREEN } else { &AVAILABLE_GENERAL };
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = wake.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -728,7 +739,10 @@ fn workers() -> bool {
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
+                            // One slot of the slow limit is free: one slow entry can go.
+                            if !queue.slow.is_empty() {
+                                AVAILABLE_GENERAL.notify_one();
+                            }
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
