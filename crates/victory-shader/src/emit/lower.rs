@@ -468,6 +468,27 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lane_loops`], for its thread only.
+    pub(super) static TEST_LANE_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a per-lane loop's latch, and a block that loops on itself, count
+/// as run by only some lanes ([`lane_regions`]): `VICTORY_LANE_LOOPS=1`;
+/// off unless set (dakisback2 666ce31). Before, the branch's own block
+/// post-dominates itself and so stayed all-lane, and a cross-half exchange
+/// with a group barrier could be placed in a loop not every lane runs.
+/// Part of the translation: the shader cache keys on it.
+fn lane_loops() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LANE_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_LOOPS").is_some_and(|v| v != "0"))
+}
+
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
@@ -516,10 +537,14 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
         // blocks reachable from the lane branch that do not post-dominate it
+        // (`VICTORY_LANE_LOOPS=1`: the branch's own block too, when a loop
+        // leads back to it: a loop's latch or a block that loops on itself,
+        // which after the first time round only some lanes run)
+        let loops = lane_loops();
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || (!(loops && b == d) && pdom[d][b / 64] >> (b % 64) & 1 == 1) {
                 continue;
             }
             seen[b] = true;
@@ -14426,5 +14451,51 @@ mod tests {
         assert!(guarded.wave_ops && plain.wave_ops);
         assert!(guarded.dxil.len() > plain.dxil.len(), "the ballot guard is there");
         assert_eq!(plain.dxil, rdna.dxil, "RDNA and the switch off read as before");
+    }
+
+    #[test]
+    fn per_lane_loops_are_not_all_lane_with_the_switch() {
+        use structure::LaneExit;
+        let check = |words: &[u32], on: bool| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, true, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let prev = super::TEST_LANE_LOOPS.replace(Some(on));
+            let all = super::all_lane_blocks(&st).unwrap();
+            super::TEST_LANE_LOOPS.set(prev);
+            (st, all)
+        };
+        // A block that loops on itself per lane: 0 -> 1 (-> 1 or 2).
+        let self_loop = [
+            0xBE82_0480, // s_mov_b64 s[2:3], 0
+            0x4A00_0081, // v_add_nc_u32 v0, 1, v0
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0x8882_026A, // s_or_b64 s[2:3], vcc, s[2:3]
+            0x8AFE_027E, // s_andn2_b64 exec, exec, s[2:3]
+            0xBF89_FFFB, // s_cbranch_execnz -> 1
+            0x88FE_027E, // s_or_b64 exec, exec, s[2:3]
+            0x7E02_0280, // v_mov_b32 v1, 0
+            S_ENDPGM,
+        ];
+        let (st, all) = check(&self_loop, true);
+        assert!(matches!(st.exits[1], LaneExit::Branch { taken: 1, not_taken: 2, .. }));
+        assert_eq!(all, vec![true, false, true]);
+        assert_eq!(check(&self_loop, false).1, vec![true, true, true], "as before without it");
+        // A loop with a latch: 0 -> 1 -> 2 (-> 1 or 3).
+        let latch = [
+            0xBE82_0480, // s_mov_b64 s[2:3], 0
+            0x4A00_0081, // v_add_nc_u32 v0, 1, v0
+            0xBF82_0000, // s_branch -> 2
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0x8882_026A, // s_or_b64 s[2:3], vcc, s[2:3]
+            0x8AFE_027E, // s_andn2_b64 exec, exec, s[2:3]
+            0xBF89_FFFA, // s_cbranch_execnz -> 1
+            0x88FE_027E, // s_or_b64 exec, exec, s[2:3]
+            0x7E02_0280, // v_mov_b32 v1, 0
+            S_ENDPGM,
+        ];
+        let (st, all) = check(&latch, true);
+        assert!(matches!(st.exits[2], LaneExit::Branch { taken: 1, not_taken: 3, .. }));
+        assert_eq!(all, vec![true, false, false, true]);
     }
 }
