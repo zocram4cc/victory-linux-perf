@@ -2233,12 +2233,7 @@ impl State {
             .find(|h| !h.samplers())
             .ok_or("no view heap bound")?;
         let host = heap.host().ok_or("no host view heap")?;
-        let index = host
-            .dynamic(1)
-            .or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            })
+        let index = host.dynamic_or_wait(1)
             .ok_or("no free dynamic slot")?;
         self.dynamic.push((std::ptr::from_ref(heap) as usize, host.id(), index, 1));
         let (texture, beside) = host.clear_view_at(index, &view).ok_or("the host cannot make the view")?;
@@ -2658,10 +2653,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic_or_wait(1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -2732,10 +2724,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic_or_wait(1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -5536,10 +5525,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host.dynamic_or_wait(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));

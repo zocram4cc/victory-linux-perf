@@ -187,6 +187,13 @@ pub(crate) struct HostHeap {
     /// had taken them all, every later table of the frame searched every
     /// slot before it was refused.
     free: std::sync::atomic::AtomicU32,
+    /// Woken when [`HostHeap::release`] gives slots back, for those that
+    /// wait for them ([`HostHeap::dynamic_or_wait`]), with the count of
+    /// releases and the release count at which a wait last found nothing
+    /// that could give any back, plus one (0: none).
+    released: std::sync::Condvar,
+    releases: std::sync::atomic::AtomicU64,
+    exhausted_at: std::sync::atomic::AtomicU64,
     /// The shortest table that found no run of free slots since slots were
     /// last given back (changed under `next`'s lock; `u32::MAX`: none).
     /// Until something is given back the free runs only shrink, so a table
@@ -491,6 +498,17 @@ impl PendingListFlip {
         self.flip.key
     }
 }
+
+/// Whether a table that finds no free dynamic slots waits for some to be
+/// given back ([`HostHeap::dynamic_or_wait`]): `VICTORY_DYNAMIC_WAIT=1`.
+fn dynamic_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DYNAMIC_WAIT"))
+}
+
+/// With [`dynamic_wait`]: waits that got their slots, waits that gave up,
+/// and refusals at once after a wait that found nothing could give any back.
+pub(crate) static DYNAMIC_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
@@ -2275,6 +2293,9 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            released: std::sync::Condvar::new(),
+            releases: std::sync::atomic::AtomicU64::new(0),
+            exhausted_at: std::sync::atomic::AtomicU64::new(0),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2435,6 +2456,100 @@ impl HostHeap {
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// [`HostHeap::dynamic`], and when none are free: the card is settled
+    /// and asked once more. With `VICTORY_DYNAMIC_WAIT=1` (off unless set;
+    /// dakisback2 0024b1e and dd31171) it waits up to 200 ms for slots to
+    /// be given back instead, waking the line of submissions, and gives up
+    /// after 15 ms with nothing in the air or in the line that could give
+    /// any back; a wait that gave up so makes the next ones give up at once
+    /// until slots are given back (lists that hold all the slots may wait
+    /// for the very list that waits, and 200 ms a draw would trip the
+    /// title's hang watch). [`DYNAMIC_WAITS`] counts.
+    pub(crate) fn dynamic_or_wait(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if !dynamic_wait() {
+            return self.dynamic(n).or_else(|| {
+                crate::host::settle_for_fence();
+                self.dynamic(n)
+            });
+        }
+        if let Some(first) = self.dynamic(n) {
+            return Some(first);
+        }
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        let mut epoch = self.releases.load(Acquire);
+        let can_free = || crate::host::flying() || crate::queue::queued() > 0;
+        if !can_free() && self.exhausted_at.load(Acquire) == epoch + 1 {
+            DYNAMIC_WAITS[2].fetch_add(1, Relaxed);
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let deadline = std::time::Duration::from_millis(200);
+        let idle_limit = std::time::Duration::from_millis(15);
+        let mut idle_since: Option<std::time::Instant> = None;
+        crate::queue::line_moved();
+        if crate::host::flying() {
+            crate::host::settle_for_fence();
+        }
+        loop {
+            if let Some(first) = self.dynamic(n) {
+                let waited = DYNAMIC_WAITS[0].fetch_add(1, Relaxed) + 1;
+                if waited <= 4 || waited.is_power_of_two() {
+                    tracing::info!(
+                        n,
+                        waited,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        free = self.free.load(Relaxed),
+                        "waited for dynamic descriptor slots to be given back (VICTORY_DYNAMIC_WAIT)"
+                    );
+                }
+                return Some(first);
+            }
+            let now = self.releases.load(Acquire);
+            if now != epoch {
+                epoch = now;
+                idle_since = None;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= deadline {
+                break;
+            }
+            if can_free() {
+                idle_since = None;
+            } else if idle_since.get_or_insert_with(std::time::Instant::now).elapsed() >= idle_limit {
+                break;
+            }
+            crate::queue::line_moved();
+            let slice = (deadline - elapsed).min(std::time::Duration::from_millis(5));
+            let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            if self.free.load(Relaxed) < n || n >= self.too_long.load(Relaxed) {
+                let _ = self.released.wait_timeout(guard, slice);
+            } else {
+                drop(guard);
+            }
+            if !crate::host::relay() && crate::host::flying() {
+                crate::host::settle_for_fence();
+            }
+        }
+        if !crate::host::flying() && self.releases.load(Acquire) == epoch {
+            self.exhausted_at.store(epoch + 1, Release);
+        }
+        let refused = DYNAMIC_WAITS[1].fetch_add(1, Relaxed) + 1;
+        if refused <= 4 || refused.is_power_of_two() {
+            tracing::warn!(
+                n,
+                refused,
+                free = self.free.load(Relaxed),
+                waited_ms = started.elapsed().as_millis() as u64,
+                flying = crate::host::flying(),
+                "no dynamic descriptor slots came back in time: a table is not made (VICTORY_DYNAMIC_WAIT)"
+            );
+        }
+        None
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3654,6 +3769,11 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+            if given > 0 {
+                self.releases.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.exhausted_at.store(0, std::sync::atomic::Ordering::Release);
+                self.released.notify_all();
+            }
         }
     }
 
