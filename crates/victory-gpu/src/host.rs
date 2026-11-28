@@ -11286,6 +11286,36 @@ fn copy_raw_spans(dst: usize, src: usize, len: usize) -> [std::ops::Range<usize>
     [start..start + copied, partial]
 }
 
+/// Copies of at least this many bytes are cut into pieces for the kept
+/// threads of [`crate::shadow::wide_run`] (`VICTORY_WIDE_COPY=1`; off by
+/// default, an A/B switch). Pieces are [`WIDE_COPY_PIECE`] bytes each.
+const WIDE_COPY_MIN: usize = 8 << 20;
+const WIDE_COPY_PIECE: usize = 2 << 20;
+
+fn wide_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WIDE_COPY"))
+}
+
+/// The `[from, to)` bytes of piece `i` of a copy of `len` bytes cut into
+/// pieces of `piece` bytes (the last one may be shorter).
+fn piece_bounds(i: usize, len: usize, piece: usize) -> (usize, usize) {
+    (i * piece, ((i + 1) * piece).min(len))
+}
+
+/// [`copy_mapped`] of a big copy, piece by piece on several threads: the
+/// next piece goes to whichever thread is free. Each piece is shorter than
+/// [`WIDE_COPY_MIN`], so it does not come back here.
+fn copy_pieces(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    let (d, s) = (dst as usize, src as usize);
+    crate::shadow::wide_ranges(len.div_ceil(WIDE_COPY_PIECE), 1, move |pieces| {
+        for i in pieces {
+            let (a, b) = piece_bounds(i, len, WIDE_COPY_PIECE);
+            copy_mapped((d + a) as *mut u8, (s + a) as *const u8, b - a, title_dst);
+        }
+    });
+}
+
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
 /// them (tiled memory, page mappings), which read as zeros here; a title
@@ -11307,6 +11337,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         _ => {}
     }
     if len == 0 {
+        return;
+    }
+    if len >= WIDE_COPY_MIN && wide_copy_on() {
+        copy_pieces(dst, src, len, title_dst);
         return;
     }
     // A title destination that is not all mapped is left alone. Asking
@@ -14529,5 +14563,35 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         list_b.close();
         list_b.reset();
         assert!(super::declared_writes(&[&list_a, &list_b]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod piece_copy_tests {
+    use super::{copy_pieces, piece_bounds};
+
+    /// The pieces cover the copy exactly once, the last one shorter.
+    #[test]
+    fn pieces_cover_the_copy_once() {
+        assert_eq!(piece_bounds(0, 4, 4), (0, 4));
+        assert_eq!(piece_bounds(0, 10, 4), (0, 4));
+        assert_eq!(piece_bounds(1, 10, 4), (4, 8));
+        assert_eq!(piece_bounds(2, 10, 4), (8, 10));
+        let len: usize = 9 << 20;
+        let cut: Vec<_> = (0..len.div_ceil(2 << 20)).map(|i| piece_bounds(i, len, 2 << 20)).collect();
+        assert_eq!(cut.len(), 5);
+        assert_eq!(cut.iter().map(|(a, b)| b - a).sum::<usize>(), len);
+        assert!(cut.windows(2).all(|w| w[0].1 == w[1].0));
+    }
+
+    /// A big copy made on several threads copies every byte, the last
+    /// partial piece included.
+    #[test]
+    fn a_big_copy_in_pieces_copies_every_byte() {
+        let len = (9 << 20) + 4097;
+        let src: Vec<u8> = (0..len).map(|i| (i * 131 + i / 4099) as u8).collect();
+        let mut dst = vec![0u8; len];
+        copy_pieces(dst.as_mut_ptr(), src.as_ptr(), len, false);
+        assert!(dst == src, "the pieces did not copy the same bytes");
     }
 }
