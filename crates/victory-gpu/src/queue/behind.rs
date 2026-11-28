@@ -200,6 +200,7 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         drop(state);
         self.work.notify_one();
+        kick();
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -215,6 +216,7 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         drop(state);
         self.work.notify_one();
+        kick();
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -226,6 +228,7 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         drop(state);
         self.work.notify_one();
+        kick();
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -241,6 +244,7 @@ impl<W: Work> Lane<W> {
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
+        kick();
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -271,6 +275,14 @@ impl<W: Work> Lane<W> {
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                    } else if let Some(fine) = fine() {
+                        // As below, in slices shorter than a millisecond.
+                        drop(state);
+                        fine.wait();
+                        state = self.lock();
+                        if state.asked == state.served {
+                            break;
+                        }
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
@@ -433,6 +445,73 @@ impl<W: Work> Lane<W> {
         }
         self.moved.notify_all();
         true
+    }
+}
+
+/// The Lane's finer wait (`VICTORY_LANE_FINE=1`, off by default; in-run
+/// A/B-able): with an entry standing at something the CPU writes without a call
+/// of ours (a memory value), the thread looks again every
+/// `VICTORY_LANE_FINE_US` microseconds (100 by default) on a high-resolution
+/// timer, and at once when told something moved (an event), instead of every
+/// millisecond on the condition variable, whose timeouts are whole
+/// milliseconds (timeline sc-tl1: 1-2.6 ms a frame idle in such waits).
+struct Fine {
+    event: usize,
+    timer: usize,
+    us: i64,
+}
+
+impl Fine {
+    fn wait(&self) {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForMultipleObjects};
+        let due = -self.us * 10;
+        let handles = [self.event as windows_sys::Win32::Foundation::HANDLE, self.timer as windows_sys::Win32::Foundation::HANDLE];
+        // SAFETY: our own event and timer, made once and never closed.
+        unsafe {
+            SetWaitableTimer(handles[1], &due, 0, None, std::ptr::null(), 0);
+            WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+        }
+    }
+}
+
+fn fine_made() -> Option<&'static Fine> {
+    static FINE: std::sync::LazyLock<Option<Fine>> = std::sync::LazyLock::new(|| {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        let asked = std::env::var_os("VICTORY_LANE_FINE").is_some_and(|v| v == "1") || crate::ab::bit("VICTORY_LANE_FINE").is_some();
+        if !asked {
+            return None;
+        }
+        let us = number("VICTORY_LANE_FINE_US").unwrap_or(100).clamp(10, 1000) as i64;
+        // SAFETY: plain creation of an unnamed event and timer.
+        let (event, timer) = unsafe {
+            (
+                CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS),
+            )
+        };
+        if event.is_null() || timer.is_null() {
+            tracing::warn!("no event or timer for the finer wait of the thread that sends submissions (VICTORY_LANE_FINE)");
+            return None;
+        }
+        Some(Fine { event: event as usize, timer: timer as usize, us })
+    });
+    FINE.as_ref()
+}
+
+/// The finer wait, if it is on now.
+fn fine() -> Option<&'static Fine> {
+    static BIT: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| crate::ab::bit("VICTORY_LANE_FINE"));
+    let made = fine_made()?;
+    BIT.map_or(true, crate::ab::on).then_some(made)
+}
+
+/// Tells the finer wait that something moved.
+fn kick() {
+    if let Some(fine) = fine_made() {
+        // SAFETY: our own event.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(fine.event as windows_sys::Win32::Foundation::HANDLE) };
     }
 }
 
