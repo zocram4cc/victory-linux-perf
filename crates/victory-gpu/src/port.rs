@@ -293,10 +293,13 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// with the PC's bytes, read before and after (the title may write between).
 /// 28 Nov: in about half the runs every target of every frame stayed empty
 /// with this port on and never with it off; the layer's statistics were the
-/// same in both. `VICTORY_PORT_CHECK=0`: not.
+/// same in both. Off by default; `VICTORY_PORT_CHECK=periodic`: on.
 fn check() -> Option<(usize, usize, usize)> {
+    // Off unless asked for (`VICTORY_PORT_CHECK=periodic`): each check waits
+    // for 12 reads of the card in turn, on the thread that writes the
+    // frame-rate line, a hitch every 5 s. The check at open stays on.
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_PORT_CHECK").is_none_or(|v| v != "0"));
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_PORT_CHECK").is_some_and(|v| v == "periodic"));
     if !*ON {
         return None;
     }
@@ -354,11 +357,13 @@ pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
+    let began = std::time::Instant::now();
     if let Some((same, differ, zeros)) = check() {
+        let ms = began.elapsed().as_secs_f64() * 1e3;
         if differ > 0 {
-            tracing::warn!(same, differ, zeros, "renderer port 1 check: the card reads other bytes than the PC has in the memory in place");
+            tracing::warn!(same, differ, zeros, ms, "renderer port 1 check: the card reads other bytes than the PC has in the memory in place");
         } else {
-            tracing::info!(same, "renderer port 1 check: the card reads the memory in place as the PC has it");
+            tracing::info!(same, ms, "renderer port 1 check: the card reads the memory in place as the PC has it");
         }
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
