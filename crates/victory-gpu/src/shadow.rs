@@ -1644,19 +1644,23 @@ fn workers() -> &'static Workers {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let (job, more) = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break (job, workers.there.fetch_sub(1, Ordering::AcqRel) > 1);
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    // The next helper is woken by this one, not by the thread
+                    // that gave the work (`wide_cascade`).
+                    if more && wide_cascade() {
+                        workers.more.notify_one();
+                    }
                     let _working = crate::timeline::span("a job for another thread");
                     job();
                 }
@@ -1697,7 +1701,9 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    if wake >= wide_threads() {
+    if wide_cascade() {
+        workers.more.notify_one();
+    } else if wake >= wide_threads() {
         workers.more.notify_all();
     } else {
         // A helper busy meanwhile looks at the queue before it sleeps, and
@@ -1753,6 +1759,16 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
+
+/// Whether [`wide`] wakes one helper and each helper that takes a job wakes
+/// the next while jobs are left (`VICTORY_WIDE_CASCADE=1`; off by default).
+/// Without it the thread that gives the work wakes all helpers itself: under
+/// Wine a wake is a system call for each sleeper, ~35 times a frame on the
+/// submitting thread (sampler: 7 % of its time in WakeByAddressAll).
+fn wide_cascade() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_WIDE_CASCADE").is_some_and(|v| v == "1"));
+    *ON
+}
 
 /// Whether [`wide`] wakes only as many helpers as it has jobs for them
 /// (foxhound 8c1fa5d). Off unless `VICTORY_WAKE_ONE=1`; with `VICTORY_AB`
