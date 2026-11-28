@@ -447,6 +447,9 @@ pub(crate) struct State {
     /// (`HostHeap::id`), first, count; given back when the list has run, is
     /// reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// The list's slab of dynamic slots (`VICTORY_LIST_SLAB`): the host
+    /// heap's identity, the next slot, and the slots left in it.
+    dynamic_slab: Option<(u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -624,12 +627,48 @@ impl Drop for State {
     }
 }
 
+/// `VICTORY_LIST_SLAB=<slots>`: the dynamic slots a list takes from its heap
+/// at a time for its tables (unset or 0: each table's own). clankerVI Wave 28
+/// uses 256; the heap's runs bound what a list may hold here.
+fn list_slab() -> u32 {
+    static SLAB: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_LIST_SLAB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    *SLAB
+}
+
 impl State {
+    /// `n` dynamic slots of `host` for a table: from the list's slab while it
+    /// has room; else a new slab of `list_slab()` slots (`n` when unset), or
+    /// `n` if the heap has no run that long. A slab taken from the heap is kept
+    /// in `self.dynamic` (given back with the list) and the table's slots are
+    /// cut from it.
+    fn take_dynamic(&mut self, host: &crate::descriptor::host::HostHeap, heap_key: usize, n: u32) -> Option<u32> {
+        if let Some((id, next, left)) = self.dynamic_slab.as_mut()
+            && *id == host.id()
+            && *left >= n
+        {
+            let first = *next;
+            *next += n;
+            *left -= n;
+            return Some(first);
+        }
+        let chunk = list_slab().max(n);
+        let (first, got) = match host.dynamic(chunk) {
+            Some(first) => (first, chunk),
+            None => (host.dynamic(n)?, n),
+        };
+        self.dynamic.push((heap_key, host.id(), first, got));
+        self.dynamic_slab = (got > n).then_some((host.id(), first + n, got - n));
+        Some(first)
+    }
+
     fn release_slots(&mut self) {
         let confirmed = !self.dynamic.is_empty()
             && crate::descriptor::host::reclaim_dynamic()
             && crate::host::host().is_some_and(|host| host.submitted_work_complete());
         crate::descriptor::release_dynamic_many(&self.dynamic, confirmed);
+        self.dynamic_slab = None;
         self.dynamic.clear();
     }
 
@@ -4670,7 +4709,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n) else {
+            let Some(first) = self.take_dynamic(host, std::ptr::from_ref(heap) as usize, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
