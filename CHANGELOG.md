@@ -9,6 +9,18 @@ generation's frames, "rendered" the title's own.
 Changes before this base (the older RYUKI line on avatarmanz's tree) are in CHANGELOG.md on the
 branch `xtx-2026-11-27`.
 
+## 2026-11-28 (help/graphics-1c8: the 0x1c8 descriptions mapped)
+
+### docs/royale/p4-1c8-format.md: the layout of device method 0x1c8's descriptions (no code change)
+Step 2 of helper 2's brief. From a dump of 10,204 descriptions (the owner's: 10,206) on an RTX 4080
+SUPER under Linux and Proton: word 0 the root signature, (1, 2) a pipeline header of register
+values, (3, 4) unknown, then (code, stage metadata) for the pixel shader (5-8), the vertex shader
+(9-12) and the primitive shader (13-16, NGG). 7,132 pipelines are primitive + pixel shader, 3,051
+vertex + pixel shader, 21 one stage without a pixel shader. The stage metadata is 0x218's kind 7
+records behind a shorter header, checked over all 20,387 stage pieces. Found on the way: the dump's
+key (`w5 ^ w9 << 1`) is 0 for every primitive shader without a pixel shader, so only one of those is
+dumped. Not measured in game: nothing runs differently.
+
 ## 2026-11-28 (Linux / Proton fork)
 
 Measured under Linux: RX 7900 XT 20 GB, Ryzen 7 5800X3D, 32 GB RAM, Proton Experimental 11 with
