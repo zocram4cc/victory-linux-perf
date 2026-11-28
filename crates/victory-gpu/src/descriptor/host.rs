@@ -162,6 +162,10 @@ pub(crate) struct HostHeap {
     /// New ones of them that wait for a draw ([`HostHeap::copied_wait`]),
     /// by the frame they were found in.
     waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
+    /// The same of placed textures, with `VICTORY_BAKE_FLUSH`
+    /// ([`HostHeap::copied_wait_placed`]): a bake takes them before their
+    /// time ([`HostHeap::copied_before_bake`]).
+    waiting_placed: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
@@ -2233,6 +2237,7 @@ impl HostHeap {
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
+            waiting_placed: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
@@ -4066,12 +4071,29 @@ impl HostHeap {
     /// The slots that have waited long enough at `frame`
     /// ([`HostHeap::copied_wait`]), each once.
     pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        self.copied_before_of(frame, false)
+    }
+
+    /// New records of placed textures, with `VICTORY_BAKE_FLUSH`: they wait
+    /// as [`HostHeap::copied_wait`]'s do, unless a bake takes them first.
+    pub(crate) fn copied_wait_placed(&self, frame: u64, slots: Vec<u32>) {
+        self.waiting_placed.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+    }
+
+    /// [`HostHeap::copied_before`] for a bake: and every record of a placed
+    /// texture that waits, however new.
+    pub(crate) fn copied_before_bake(&self, frame: u64) -> Vec<u32> {
+        self.copied_before_of(frame, true)
+    }
+
+    fn copied_before_of(&self, frame: u64, all_placed: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+        for (queue, all) in [(&self.waiting, false), (&self.waiting_placed, all_placed)] {
+            let mut waiting = queue.lock().unwrap_or_else(|e| e.into_inner());
+            while waiting.front().is_some_and(|(written, _)| all || written + COPIED_GRACE <= frame) {
+                out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            }
         }
-        drop(waiting);
         out.sort_unstable();
         out.dedup();
         out

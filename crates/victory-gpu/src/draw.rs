@@ -267,6 +267,22 @@ struct BakeSync {
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 
+/// With `VICTORY_BAKE_FLUSH` (`crate::descriptor::bake_flush`): a bake's
+/// texture pass (write) against the plain ones of other threads of
+/// `VICTORY_THIN` (read), so none of those takes a due slot onto a list of
+/// its own while the bake serves it (dakisback2 13e971e).
+static HEAP_TEXTURES_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// A plain texture pass's side of [`HEAP_TEXTURES_GATE`], with
+/// `VICTORY_BAKE_FLUSH` only.
+fn bake_gate_read() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    crate::descriptor::bake_flush().then(|| HEAP_TEXTURES_GATE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Bakes whose round of `crate::descriptor::sync_heaps_for_bake` made slots
+/// of placed textures at once, and those slots.
+static BAKE_FLUSHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
@@ -2809,7 +2825,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        {
+            let _gate = bake_gate_read();
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2982,6 +3001,27 @@ impl State {
     /// on a dedicated internal command list and descriptors are published only
     /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
     /// never submit a bake draw ahead of its texture uploads.
+    /// `VICTORY_BAKE_FLUSH`: what the title copied into the heaps raw is
+    /// mirrored before a bake, the slots of placed textures at once, and
+    /// what that makes waiting is made.
+    fn flush_copied_for_bake(frame: u64) {
+        let placed = crate::descriptor::sync_heaps_for_bake();
+        crate::descriptor::make_waiting();
+        if placed > 0 {
+            let n = BAKE_FLUSHED[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let total = BAKE_FLUSHED[1].fetch_add(placed, Ordering::Relaxed) + placed;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(
+                    frame,
+                    bakes = n,
+                    placed_this_bake = placed,
+                    placed_total = total,
+                    "slots of placed textures copied in lately are made before a decoration bake (VICTORY_BAKE_FLUSH)"
+                );
+            }
+        }
+    }
+
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
         if compute {
@@ -3069,7 +3109,11 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
+            let _gate = crate::descriptor::bake_flush().then(|| HEAP_TEXTURES_GATE.write().unwrap_or_else(|e| e.into_inner()));
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::descriptor::bake_flush() {
+                Self::flush_copied_for_bake(frame);
+            }
             let gpu = crate::host::host();
             if bake_slot.is_none()
                 && let Some(gpu) = gpu
@@ -3194,7 +3238,10 @@ impl State {
                 arm(true);
             }
         }
-        let _ = self.heap_textures(list, heap, host, None);
+        {
+            let _gate = bake_gate_read();
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         PASS_BUDGET.set(None);
         finish(true, false, 0, None);
     }
