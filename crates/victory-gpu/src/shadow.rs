@@ -1766,8 +1766,9 @@ const WIDE_JOB: usize = 1 << 20;
 /// Wine a wake is a system call for each sleeper, ~35 times a frame on the
 /// submitting thread (sampler: 7 % of its time in WakeByAddressAll).
 fn wide_cascade() -> bool {
+    static BIT: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| crate::ab::bit("VICTORY_WIDE_CASCADE"));
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_WIDE_CASCADE").is_some_and(|v| v == "1"));
-    *ON
+    BIT.map_or(*ON, crate::ab::on)
 }
 
 /// Whether [`wide`] wakes only as many helpers as it has jobs for them
