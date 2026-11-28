@@ -7553,3 +7553,17 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
 }
+
+/// Whether in-place constant buffers are made once per list and kept in
+/// [`ListViews`] (`VICTORY_LIST_CBV_CACHE=1`, off by default; `VICTORY_AB`
+/// may name it).
+pub(crate) fn list_cbv_cache() -> bool {
+    static ON: std::sync::LazyLock<Result<bool, u32>> = std::sync::LazyLock::new(|| match crate::ab::bit("VICTORY_LIST_CBV_CACHE") {
+        Some(bit) => Err(bit),
+        None => Ok(crate::switch::on("VICTORY_LIST_CBV_CACHE")),
+    });
+    match *ON {
+        Ok(on) => on,
+        Err(bit) => crate::ab::on(bit),
+    }
+}
