@@ -198,16 +198,34 @@ pub(crate) fn free_bytes() -> u64 {
 struct Heap {
     heap: ID3D12Heap,
     free: Vec<(u32, u32)>,
+    /// Sum of the free runs, kept under the pool's lock so a look for room
+    /// does not add up every heap's runs.
+    free_tiles: u32,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
 // any thread may make; its free runs are plain numbers behind `POOL`'s lock.
 unsafe impl Send for Heap {}
 
-impl Heap {
-    fn free_tiles(&self) -> u32 {
-        self.free.iter().map(|run| run.1).sum()
+/// The place of the heap with the fewest free tiles that still holds
+/// `count` (an exact fit ends the look), so small levels leave the heaps
+/// with long free runs for the large ones. `free` is each place's free
+/// tiles, `None` for an empty place.
+fn tightest(free: impl Iterator<Item = Option<u32>>, count: u32) -> Option<usize> {
+    let mut found = None;
+    let mut best = u32::MAX;
+    for (index, free) in free.enumerate() {
+        let Some(free) = free else { continue };
+        if free < count || free >= best {
+            continue;
+        }
+        found = Some(index);
+        best = free;
+        if free == count {
+            break;
+        }
     }
+    found
 }
 
 /// The pool's heaps by place; a place is empty after its heap went back to
@@ -216,14 +234,15 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
-/// the heap, its place in the pool and the runs (first tile, tiles). A new
+/// the heap, its place in the pool and the runs (first tile, tiles). Of the
+/// heaps with that many free the tightest fit is used ([`tightest`]). A new
 /// heap is made when no heap has that many free and `allow_new_heap` is true.
 fn take(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
+    let found = tightest(pool.iter().map(|h| h.as_ref().map(|h| h.free_tiles)), count);
     let index = match found {
         Some(index) => index,
         None => {
@@ -248,6 +267,7 @@ fn take(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D
             let fresh = Heap {
                 heap: made?,
                 free: vec![(0, HEAP_TILES)],
+                free_tiles: HEAP_TILES,
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
@@ -276,6 +296,7 @@ fn take(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D
         }
         left -= part;
     }
+    h.free_tiles -= count;
     Some((h.heap.clone(), index, runs))
 }
 
@@ -298,7 +319,8 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         }
     }
     h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
+    h.free_tiles = h.free.iter().map(|run| run.1).sum();
+    let all_free = h.free_tiles == HEAP_TILES;
     if all_free && pool.iter().flatten().count() > 1 {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
@@ -1023,6 +1045,18 @@ mod tests {
 
     use super::*;
     use crate::host::{compile, transition, warp_adapter};
+
+    #[test]
+    fn the_tightest_heap_that_holds_the_tiles_is_taken() {
+        let free = [Some(40), None, Some(9), Some(12), Some(9)];
+        // The first of the equal tightest fits; the empty place is skipped.
+        assert_eq!(tightest(free.into_iter(), 5), Some(2));
+        assert_eq!(tightest(free.into_iter(), 10), Some(3));
+        assert_eq!(tightest(free.into_iter(), 41), None);
+        // An exact fit ends the look.
+        assert_eq!(tightest([Some(30), Some(7), Some(2)].into_iter(), 7), Some(1));
+        assert_eq!(tightest(std::iter::empty(), 1), None);
+    }
 
     const SIDE: u32 = 1024;
     const LEVELS: u16 = 11;
