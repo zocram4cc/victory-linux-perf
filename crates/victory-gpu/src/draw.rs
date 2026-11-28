@@ -4717,7 +4717,7 @@ impl State {
                 if list_views
                     && !half_here
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(list, recording, words, index)
                 {
                     let kind = group
                         .entry(k)

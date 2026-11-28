@@ -3216,7 +3216,7 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(&self, list: &crate::host::HostList, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3246,7 +3246,21 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, kept, listed, holder: 0 });
+            }
+            // (`VICTORY_LIST_HOLDS=1`) The list holds what the view shows, once,
+            // for as long as its submission may run: the dynamic slots it copies
+            // the view into hold nothing.
+            let holds = list_holds();
+            if holds {
+                let holder = list.identity();
+                let made = views.made.get_mut(&words)?;
+                if made.holder != holder {
+                    made.holder = holder;
+                    if let Some(resource) = &made.kept {
+                        list.keep(resource);
+                    }
+                }
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -3256,7 +3270,11 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep_srv(index, made.kept.as_ref(), &made.view);
+            if holds {
+                self.keep(index, None);
+            } else {
+                self.keep_srv(index, made.kept.as_ref(), &made.view);
+            }
             Some(made.listed)
         })
     }
@@ -7477,6 +7495,8 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    /// (`VICTORY_LIST_HOLDS=1`) The host list that holds `kept`.
+    holder: usize,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -7552,4 +7572,17 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// `VICTORY_LIST_HOLDS=1`: a list holds the resources of the views it makes once
+/// ([`HostHeap::make_listed`]), instead of each dynamic slot it copies one into
+/// holding it (a lock, a reference and a retirement per copy). Off by default.
+/// With `VICTORY_AB=<s>,VICTORY_LIST_HOLDS` on and off while the title runs.
+fn list_holds() -> bool {
+    static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_LIST_HOLDS")) {
+        return crate::ab::on(bit);
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_HOLDS"))
 }
