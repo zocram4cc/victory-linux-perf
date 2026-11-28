@@ -3215,8 +3215,14 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// `None` (the slot is not made): not a view kept so. The copies into the
+    /// slot (and into its raw twin) are the caller's: [`ListedCopies`].
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+    ) -> Option<(Listed, D3D12_CPU_DESCRIPTOR_HANDLE, Option<D3D12_CPU_DESCRIPTOR_HANDLE>)> {
         if self.sampler {
             return None;
         }
@@ -3295,28 +3301,38 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+            let main_src = views.slot(made.at);
+            let twin_src = if made.twin && twins {
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(views.slot(made.at + 1))
             } else {
                 self.clear_twin(index);
-            }
+                None
+            };
             self.keep_srv(index, made.kept.as_ref(), &made.view);
-            Some(made.listed)
+            Some((made.listed, main_src, twin_src))
         })
     }
 
-    /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
-    /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// Copies the views `srcs` (CPU handles of this thread's heap) into the
+    /// slots from `to` on, or their raw twins if `raw`, in one
+    /// `CopyDescriptors`.
+    fn copy_batch_from(&self, to: u32, raw: bool, srcs: &[D3D12_CPU_DESCRIPTOR_HANDLE]) {
+        let to = if raw { self.raw + to } else { to };
         #[cfg(feature = "diagnostics")]
-        if let Some(written) = self.written.get(to as usize) {
-            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        {
+            let now = crate::host::coarse_ms() as u32;
+            for i in 0..srcs.len() {
+                if let Some(written) = self.written.get(to as usize + i) {
+                    written.store(now, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         let Some(host) = host() else { return };
-        // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let dest = self.cpu(to);
+        let count = srcs.len() as u32;
+        // SAFETY: contiguous slots of our heap; `srcs` are live handles of this thread's heap.
+        unsafe { host.device.CopyDescriptors(1, &dest, Some(&count as *const u32), count, srcs.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -7521,6 +7537,68 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+}
+
+/// Copies of listed views into the slots of one table, sent in runs of
+/// contiguous slots: one `CopyDescriptors` a run, not one per view.
+pub(crate) struct ListedCopies {
+    main: CopyRun,
+    twin: CopyRun,
+}
+
+/// Copies into contiguous slots from `start` on (the raw twins if `raw`).
+struct CopyRun {
+    raw: bool,
+    start: u32,
+    len: usize,
+    srcs: [D3D12_CPU_DESCRIPTOR_HANDLE; COPY_RUN],
+}
+
+/// Views a run holds before it is sent.
+const COPY_RUN: usize = 64;
+
+impl ListedCopies {
+    pub(crate) fn new() -> ListedCopies {
+        ListedCopies { main: CopyRun::new(false), twin: CopyRun::new(true) }
+    }
+
+    /// Adds the copy of `main` into slot `index`, and `twin`, if any, into its raw twin.
+    pub(crate) fn add(&mut self, host: &HostHeap, index: u32, main: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) {
+        self.main.push(host, index, main);
+        if let Some(twin) = twin {
+            self.twin.push(host, index, twin);
+        }
+    }
+
+    /// Sends what the runs still hold.
+    pub(crate) fn flush(&mut self, host: &HostHeap) {
+        self.main.send(host);
+        self.twin.send(host);
+    }
+}
+
+impl CopyRun {
+    fn new(raw: bool) -> CopyRun {
+        CopyRun { raw, start: 0, len: 0, srcs: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); COPY_RUN] }
+    }
+
+    fn push(&mut self, host: &HostHeap, index: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.len > 0 && (index != self.start + self.len as u32 || self.len == COPY_RUN) {
+            self.send(host);
+        }
+        if self.len == 0 {
+            self.start = index;
+        }
+        self.srcs[self.len] = src;
+        self.len += 1;
+    }
+
+    fn send(&mut self, host: &HostHeap) {
+        if self.len > 0 {
+            host.copy_batch_from(self.start, self.raw, &self.srcs[..self.len]);
+            self.len = 0;
+        }
+    }
 }
 
 /// The descriptors a thread made for one recording of a list, by the record

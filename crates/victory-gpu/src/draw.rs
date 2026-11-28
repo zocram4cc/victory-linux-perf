@@ -4696,6 +4696,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let mut copies = crate::descriptor::host::ListedCopies::new();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4708,8 +4709,9 @@ impl State {
                 if list_views
                     && !half_here
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some((mut listed, main_src, twin_src)) = host.make_listed(recording, words, index)
                 {
+                    copies.add(host, index, main_src, twin_src);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -4826,6 +4828,7 @@ impl State {
                     }
                 }
             }
+            copies.flush(host);
             made.push((slot, first * 32));
         }
         made
