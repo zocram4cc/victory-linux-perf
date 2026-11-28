@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 setlocal
 
@@ -12,6 +12,7 @@ set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
 set "XEN_FRAMEGEN=1"
+set "XEN_SKIP_INTRO=0"
 set "XEN_PROFILE=balanced"
 if exist "%ROOT%\launcher_prefs.bat" call "%ROOT%\launcher_prefs.bat"
 
@@ -173,9 +174,20 @@ if /I "%XEN_PROFILE%"=="safe" (
     set "VICTORY_SNAPSHOT_POOL=24"
     set "VICTORY_FILE_PHYSICAL=1"
 )
+if /I "%XEN_PROFILE%"=="wave13_fps" (
+    REM Opt-in. Same switches as presets\5_Wave13_FPS_Experimental.bat.
+    REM Run warm_shaders.bat first: a 16 ms pipeline budget drops draws whose
+    REM pipeline is not ready. Does not lower VICTORY_COMPUTE_WAIT_MS.
+    set "VICTORY_HEAP_RECHECK=0"
+    set "VICTORY_PIPELINE_WAIT_MS=16"
+    set "VICTORY_LANE_CORE=1"
+    set "VICTORY_THIN_THREADS=6"
+    set "VICTORY_WC_KEEP_STORES=1"
+)
 
-REM RDNA4 crash-shader shield
+REM RDNA4 crash-shader shield + optional startup intro skip
 set "VICTORY_SKIP_PIPELINES=240cb516c1af0bc3"
+if "%XEN_SKIP_INTRO%"=="1" set "VICTORY_SKIP_INTRO=1"
 
 REM PC Controls & Perf Overlay (F2 or ~ = mouse-look, F3 = FPS HUD, top-right corner)
 set "VICTORY_KBM_PC=1"

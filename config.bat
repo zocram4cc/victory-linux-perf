@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 REM ============================================================================
 REM  RAZDA4A XEN — Budget & 16 GB RAM Edition
 REM  Edit ONLY the two lines below to point to YOUR folder and YOUR executable!

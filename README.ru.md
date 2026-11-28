@@ -5,12 +5,12 @@
 <h1 align="center">RAZDA4A XEN</h1>
 
 <p align="center">
-  Direct3D 12 рантайм для AMD RDNA.<br>
-  <b>Wave 11</b> · <b>~31 native / 62-63 FG</b>
+  Direct3D 12 рантайм и GUI-лаунчер для AMD RDNA2+.<br>
+  <b>Wave 13</b> · <b>~15-18 native / 30-36 FG</b> (Ryzen 5 5600) · <b>~31 native / 62-63 FG</b> (Ryzen 7 7800X3D)
 </p>
 
 <p align="center">
-  <img alt="Релиз: Wave 11" src="https://img.shields.io/badge/release-Wave%2011-2ea44f">
+  <img alt="Релиз: Wave 13" src="https://img.shields.io/badge/release-Wave%2013-2ea44f">
   <a href="https://github.com/crossducking/RAZDA4A-XEN/archive/refs/heads/main.zip"><img alt="Скачать ZIP ветки main" src="https://img.shields.io/badge/download-main%20ZIP-0969da"></a>
   <a href="LICENSE"><img alt="Лицензия GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
   <img alt="Windows 10/11 и Linux через Proton" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20Proton-informational">
@@ -24,15 +24,23 @@
   <a href="README.pt-BR.md">Português (BR)</a>
 </p>
 
+## Что нового в Wave 13
+
+- **Новый GUI-лаунчер v1 (`RAZDA4A XEN Launcher.exe`)**: тёмный WPF-лаунчер с мастером первого запуска, детектом GPU/VRAM/Smart App Control, бейджем Wave + проверкой SHA-256, кастомайзером с панелью описаний, прогревом шейдеров, бэкапом сейвов и локальным санитизированным баг-репортом *(требует .NET 8 Desktop Runtime; классический **`RAZDA4A XEN.bat`** без зависимостей остаётся рядом)*.
+- **Моментальный старт (`VICTORY_SKIP_INTRO=1`)**: опциональная галка в лаунчере перематывает стартовые Bink-ролики без правки файлов игры (внутриигровые видео не тронуты).
+- **Живой индикатор компиляции шейдеров на экране**: автоматически показывает `COMPILING SHADERS: N LEFT — PLEASE WAIT`, пока компилируются пайплайны, даже если F3-оверлей выключен.
+- **Честный двойной F3-оверлей `NATIVE / FG` + брендинг RAZDA4A XEN**: раздельно показывает нативный FPS и кадры с Frame Generation в HUD и заголовке окна.
+- **Оптимизации CPU, памяти и стабильности**: PR #1/#2/#3 (8 ГБ Safe Mode, фикс воды wave32, low-4 GiB и краш-логи), 6 апстрим-шейдеров, `.bat` без UTF-8 BOM, `canonical_placed` (в 4.5× ниже спайки хипа), `DirectSrvCache` + `HostList::write_epoch`, AVX2 `Shadow::take`, lock-free fast-path в `watch.rs`, консольные форматы `189-191` и опциональный пресет **`Wave 13 FPS`** (`THIN_THREADS=6`, `HEAP_RECHECK=0`, `PIPELINE_WAIT_MS=16`, `LANE_CORE=1`).
+
 ## Результаты
 
 | | |
 |---|---|
-| **Релиз** | Wave 11 (`main`) |
-| **Машина** | Radeon RX 9060 XT + Ryzen 7 7800X3D |
-| **FPS** | **~31 native / 62-63 FG** |
+| **Релиз** | Wave 13 (`main`) |
+| **Стенд 6 ядер (открытый мир)** | RX 9060 XT 16 ГБ + Ryzen 5 5600 + 16 ГБ RAM: **15-18 native / 30-36 FG** (плотный город 10k draw: **13-16 native**) |
+| **Эталонный стенд X3D** | RX 9060 XT 16 ГБ + Ryzen 7 7800X3D: **~31 native / 62-63 FG** |
 
-`62-63 FG` — это frame generation. Нативно — ~31.
+Frame Generation удваивает только отображаемые кадры; нативный FPS не меняется.
 
 Карты на 8 ГБ идут в Safe Mode. На RX 7600 замерено **12.7 native / 24.86 FG**. Таблицы: [Замеры](docs/ru/performance.md).
 
@@ -41,8 +49,8 @@
 В репозитории нет файлов игры. Используйте свою копию.
 
 1. Скачайте [main.zip](https://github.com/crossducking/RAZDA4A-XEN/archive/refs/heads/main.zip) или `git clone --branch main https://github.com/crossducking/RAZDA4A-XEN.git` и распакуйте.
-2. Запустите **`RAZDA4A_XEN.exe`** или **`RAZDA4A XEN.bat`**.
-3. В лаунчере выберите `.exe` игры, профиль и frame generation, затем **Launch**.
+2. Запустите **`RAZDA4A XEN Launcher.exe`** (рекомендуется, .NET 8 Desktop Runtime) или **`RAZDA4A XEN.bat`** (без доп. зависимостей). **Не** запускайте `.exe` игры напрямую.
+3. Выберите `.exe` распакованной игры, один раз прогоните **Warm Shaders** (`warm_shaders.bat`), выберите профиль (после прогрева попробуйте **Wave 13 FPS**) и нажмите **Launch**.
 
 Не запускайте исполняемый файл игры напрямую. Рантайм подключается только через лаунчер.
 

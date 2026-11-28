@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$PrefsFile,
     [string]$ConfigFile = "",
@@ -69,11 +69,13 @@ if ($ConfigFile -and (Test-Path $ConfigFile)) {
 # --- Load saved preferences (or apply smart hardware defaults on first run) ---
 $hasSavedPrefs = Test-Path $PrefsFile
 $frameGen = -not $isLowVram
+$skipIntro = $false
 $profile = if ($isLowVram) { "safe" } else { "balanced" }
 
 if ($hasSavedPrefs) {
     foreach ($line in Get-Content $PrefsFile -Encoding UTF8 -ErrorAction SilentlyContinue) {
         if ($line -match 'set\s+"XEN_FRAMEGEN=([01])"') { $frameGen = ($Matches[1] -eq "1") }
+        if ($line -match 'set\s+"XEN_SKIP_INTRO=([01])"') { $skipIntro = ($Matches[1] -eq "1") }
         if ($line -match 'set\s+"XEN_PROFILE=([^"]+)"') { $profile = $Matches[1].Trim() }
     }
 }
@@ -81,7 +83,7 @@ if ($hasSavedPrefs) {
 # --- Build Dark WinForms Launcher ---
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "RAZDA4A XEN - Launch Options"
-$form.Size = New-Object System.Drawing.Size(540, 365)
+$form.Size = New-Object System.Drawing.Size(540, 398)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -186,16 +188,24 @@ $lblFgHint.AutoSize = $true
 $lblFgHint.Location = New-Object System.Drawing.Point(36, 166)
 $form.Controls.Add($lblFgHint)
 
+# Skip startup intro checkbox
+$chkSkipIntro = New-Object System.Windows.Forms.CheckBox
+$chkSkipIntro.Text = "Skip startup intro videos (fast-forward Bink boot clips; keeps in-game videos)"
+$chkSkipIntro.Checked = $skipIntro
+$chkSkipIntro.AutoSize = $true
+$chkSkipIntro.Location = New-Object System.Drawing.Point(18, 192)
+$form.Controls.Add($chkSkipIntro)
+
 # Profile selector
 $lblProf = New-Object System.Windows.Forms.Label
 $lblProf.Text = "Memory / GPU Profile:"
 $lblProf.AutoSize = $true
-$lblProf.Location = New-Object System.Drawing.Point(18, 200)
+$lblProf.Location = New-Object System.Drawing.Point(18, 228)
 $form.Controls.Add($lblProf)
 
 $cmbProf = New-Object System.Windows.Forms.ComboBox
 $cmbProf.DropDownStyle = "DropDownList"
-$cmbProf.Location = New-Object System.Drawing.Point(175, 197)
+$cmbProf.Location = New-Object System.Drawing.Point(175, 225)
 $cmbProf.Size = New-Object System.Drawing.Size(339, 26)
 $cmbProf.BackColor = [System.Drawing.Color]::FromArgb(36, 39, 48)
 $cmbProf.ForeColor = [System.Drawing.Color]::White
@@ -203,7 +213,8 @@ $cmbProf.ForeColor = [System.Drawing.Color]::White
 [void]$cmbProf.Items.Add("Low-Commit NVMe (16 GB RAM / Small Pagefile)")
 [void]$cmbProf.Items.Add("Max FPS Experimental (PORT_CBV)")
 [void]$cmbProf.Items.Add("Safe Mode (8-12 GB VRAM / Live-Budget Fit)")
-$idxMap = @{ "balanced" = 0; "low_commit" = 1; "cbv_exp" = 2; "safe" = 3 }
+[void]$cmbProf.Items.Add("Wave 13 FPS experimental (heap recheck off, pipeline wait 16 ms, lane core)")
+$idxMap = @{ "balanced" = 0; "low_commit" = 1; "cbv_exp" = 2; "safe" = 3; "wave13_fps" = 4 }
 $cmbProf.SelectedIndex = if ($idxMap.ContainsKey($profile)) { $idxMap[$profile] } else { 0 }
 $form.Controls.Add($cmbProf)
 
@@ -212,14 +223,14 @@ $lblNote.Text = "Tip: 1st launch compiles PSO shaders (1-3 min); 2nd launch is s
 $lblNote.ForeColor = [System.Drawing.Color]::FromArgb(145, 152, 168)
 $lblNote.Font = New-Object System.Drawing.Font("Segoe UI", 8.2)
 $lblNote.AutoSize = $true
-$lblNote.Location = New-Object System.Drawing.Point(18, 236)
+$lblNote.Location = New-Object System.Drawing.Point(18, 264)
 $form.Controls.Add($lblNote)
 
 # Utility buttons (left side): Warm Shaders + Export Bug Report
 $btnWarm = New-Object System.Windows.Forms.Button
 $btnWarm.Text = "Warm Shaders"
 $btnWarm.Size = New-Object System.Drawing.Size(112, 34)
-$btnWarm.Location = New-Object System.Drawing.Point(18, 272)
+$btnWarm.Location = New-Object System.Drawing.Point(18, 302)
 $btnWarm.BackColor = [System.Drawing.Color]::FromArgb(52, 56, 68)
 $btnWarm.ForeColor = [System.Drawing.Color]::White
 $btnWarm.FlatStyle = "Flat"
@@ -235,7 +246,7 @@ $form.Controls.Add($btnWarm)
 $btnLogs = New-Object System.Windows.Forms.Button
 $btnLogs.Text = "Export Logs"
 $btnLogs.Size = New-Object System.Drawing.Size(102, 34)
-$btnLogs.Location = New-Object System.Drawing.Point(138, 272)
+$btnLogs.Location = New-Object System.Drawing.Point(138, 302)
 $btnLogs.BackColor = [System.Drawing.Color]::FromArgb(52, 56, 68)
 $btnLogs.ForeColor = [System.Drawing.Color]::White
 $btnLogs.FlatStyle = "Flat"
@@ -252,7 +263,7 @@ $form.Controls.Add($btnLogs)
 $btnLaunch = New-Object System.Windows.Forms.Button
 $btnLaunch.Text = "Launch"
 $btnLaunch.Size = New-Object System.Drawing.Size(120, 34)
-$btnLaunch.Location = New-Object System.Drawing.Point(274, 272)
+$btnLaunch.Location = New-Object System.Drawing.Point(274, 302)
 $btnLaunch.BackColor = [System.Drawing.Color]::FromArgb(46, 134, 222)
 $btnLaunch.ForeColor = [System.Drawing.Color]::White
 $btnLaunch.FlatStyle = "Flat"
@@ -277,7 +288,7 @@ $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = "Cancel"
 $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 $btnCancel.Size = New-Object System.Drawing.Size(110, 34)
-$btnCancel.Location = New-Object System.Drawing.Point(404, 272)
+$btnCancel.Location = New-Object System.Drawing.Point(404, 302)
 $btnCancel.BackColor = [System.Drawing.Color]::FromArgb(52, 56, 68)
 $btnCancel.ForeColor = [System.Drawing.Color]::White
 $btnCancel.FlatStyle = "Flat"
@@ -306,12 +317,14 @@ if ($ConfigFile -and $chosenExe -and (Test-Path $chosenExe -PathType Leaf)) {
 }
 
 $fgVal = if ($chkFg.Checked) { "1" } else { "0" }
-$profKeys = @("balanced", "low_commit", "cbv_exp", "safe")
+$skipIntroVal = if ($chkSkipIntro.Checked) { "1" } else { "0" }
+$profKeys = @("balanced", "low_commit", "cbv_exp", "safe", "wave13_fps")
 $profVal = $profKeys[$cmbProf.SelectedIndex]
 
 $prefLines = @(
     "@echo off"
     "set `"XEN_FRAMEGEN=$fgVal`""
+    "set `"XEN_SKIP_INTRO=$skipIntroVal`""
     "set `"XEN_PROFILE=$profVal`""
 ) -join "`r`n"
 [System.IO.File]::WriteAllText($PrefsFile, $prefLines + "`r`n", $utf8NoBom)
