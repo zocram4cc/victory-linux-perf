@@ -496,6 +496,40 @@ static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether a new deferred flip of a slot replaces one still waiting for the
+/// same slot in another list not yet sent (`VICTORY_BAKE_FLIP_DEDUP=1`; off
+/// unless set; dakisback2 dd31171): the slot is uploaded again on several
+/// lists, and a bake's pass (`take_pending_list_flips`) went through every
+/// one of them. The newer list flips it; the older does not.
+fn flip_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BAKE_FLIP_DEDUP"))
+}
+
+/// Deferred flips replaced by a newer one of the same slot ([`flip_dedup`]).
+pub(crate) static FLIPS_REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds `item` to [`PENDING_LIST_FLIPS`]; with [`flip_dedup`] in place of
+/// one of the same slot, whose stand-in time it keeps if it names the same
+/// record.
+fn push_pending_list_flip(mut item: PendingListFlip, dedup: bool) {
+    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if dedup
+        && let Some(pos) = pending.iter().position(|p| p.flip.heap == item.flip.heap && p.flip.index == item.flip.index)
+    {
+        let old = pending.swap_remove(pos);
+        if old.flip.key == item.flip.key {
+            item.flip.late = item.flip.late.or(old.flip.late);
+        }
+        let n = FLIPS_REPLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(replaced = n, "a deferred flip of a slot replaced one of the same slot on another list (VICTORY_BAKE_FLIP_DEDUP)");
+        }
+    }
+    pending.push(item);
+    PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+}
+
 fn take_pending_list_flip(id: u64) -> Option<Flip> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
@@ -3136,19 +3170,11 @@ impl HostHeap {
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
+        use std::sync::atomic::Ordering::Relaxed;
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id,
-                origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), Release);
-        }
+        push_pending_list_flip(PendingListFlip { id, origin, flip: Flip { after: 0, heap, index, handle, key, late } }, flip_dedup());
         struct PendingGuard(u64);
         impl PendingGuard {
             fn id(&self) -> u64 {
@@ -7730,6 +7756,27 @@ pub(crate) fn list_views() -> bool {
 #[cfg(test)]
 mod bake_flip_tests {
     use super::*;
+
+    #[test]
+    fn pending_list_flips_are_replaced_per_slot_and_keep_their_stand_in_time() {
+        let heap = 0xfeed_faceusize;
+        let next = || NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (id1, id2, id3, id4) = (next(), next(), next(), next());
+        let item = |id, origin, index, key, late| PendingListFlip {
+            id,
+            origin: (origin, 1),
+            flip: Flip { after: 0, heap, index, handle: 0, key, late },
+        };
+        push_pending_list_flip(item(id1, 10, 42, 100, Some(5)), true);
+        push_pending_list_flip(item(id2, 11, 42, 100, None), true);
+        assert!(take_pending_list_flip(id1).is_none(), "the older one of the slot is gone");
+        assert_eq!(take_pending_list_flip(id2).map(|f| f.late), Some(Some(5)));
+        // Another record: its own time only. Without the switch: both stay.
+        push_pending_list_flip(item(id3, 12, 43, 200, Some(9)), false);
+        push_pending_list_flip(item(id4, 13, 43, 201, None), true);
+        assert!(take_pending_list_flip(id3).is_none());
+        assert_eq!(take_pending_list_flip(id4).map(|f| f.late), Some(None));
+    }
 
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
