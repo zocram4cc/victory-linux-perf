@@ -268,6 +268,8 @@ impl<W: Work> Lane<W> {
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                let idle = (state.asked == state.served)
+                    .then(|| (Instant::now(), state.items.iter().any(|e| e.what.folded())));
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -281,6 +283,9 @@ impl<W: Work> Lane<W> {
                             break;
                         }
                     }
+                }
+                if let Some((began, lists)) = idle {
+                    STATS[if lists { IDLE_LISTS } else { IDLE_OTHER }].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
                 }
                 (state.asked, state.next)
             };
@@ -693,7 +698,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -706,6 +711,10 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Idle in the thread that serves the line while the lists of its head submission are not translated yet.
+const IDLE_LISTS: usize = 11;
+/// Idle in that thread for other waits: nothing in the line, values, fences.
+const IDLE_OTHER: usize = 12;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -945,6 +954,11 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    tracing::info!(
+        "the thread that serves the line stood idle {:.2} ms a frame while the lists of a submission at its head were not translated yet, {:.2} ms for other waits (nothing in the line, values, fences)",
+        ms(IDLE_LISTS),
+        ms(IDLE_OTHER)
     );
 }
 
