@@ -95,6 +95,13 @@ pub(crate) enum Role {
     /// the light around, where the title's probes see no sky
     /// ([`reflect_fix`]).
     Screen,
+    /// (`VICTORY_AMBIENT_ALPHA=<multiple>`) Filters the light of particles
+    /// and other transparent things, a 3D volume (`CS_SpatialFilterAlpha`;
+    /// the volume is at [`ALPHA`]) ([`alpha`]).
+    Alpha,
+    /// (`VICTORY_AMBIENT_ALPHA`) The fallback program that writes the same
+    /// volume (`CS_GatherAndShadeAlpha_Fallback`; at [`ALPHA_FALLBACK`]).
+    AlphaFallback,
 }
 
 /// The program's part in this, by its name in the container.
@@ -112,6 +119,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Miss)
     } else if reflect_fix() > 0.0 && has(b"CS_ResolveScreenSpace_") {
         Some(Role::Screen)
+    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
+    } else if alpha() > 0.0 && has(b"CS_GatherAndShadeAlpha_Fallback") {
+        Some(Role::AlphaFallback)
     } else {
         None
     }
@@ -172,6 +183,11 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the light of particles and other transparent things is, a 3D
+/// R11G11B10 volume of SH L0 terms (2 sqrt(pi) times the light), for
+/// [`Role::Alpha`] and [`Role::AlphaFallback`] (dakisback2 f4524e6).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+pub(crate) const ALPHA_FALLBACK: (u8, u32) = (1, 56);
 /// (`VICTORY_REFLECT_FIX`) Where `CS_ResolveScreenSpace` writes its
 /// reflections: R11G11B10_FLOAT (checked by format at the hook).
 pub(crate) const SCREEN_REFLECTIONS: (u8, u32) = (1, 128);
@@ -288,6 +304,22 @@ fn air() -> f32 {
     })
 }
 
+/// The most the light of particles and other transparent things may be, as
+/// a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset
+/// or 0: what the title has; dakisback2 f4524e6 has 1.5 by default). With
+/// the ray-tracing structure builder off, the rays the title fills that
+/// volume from find nothing and take the sky's light: dust and particles
+/// indoors glow a bright bluish white. Needs the stand-in
+/// (`VICTORY_AMBIENT=<level>`), as [`air`] does.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| alpha_of(std::env::var("VICTORY_AMBIENT_ALPHA").ok().as_deref()))
+}
+
+fn alpha_of(set: Option<&str>) -> f32 {
+    set.and_then(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
 /// The most a reflection may hold, as a part of the light around
 /// (`VICTORY_AMBIENT_REFLECT=<part>`; unset or 0: the title's reflections as
 /// they are).
@@ -337,7 +369,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -353,6 +385,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float cut;
     float held; uint leftover;
     float fix_held; float sky;
+    float alpha;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -569,6 +602,38 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef ALPHA
+RWTexture3D<float3> alpha_light : register(u0);
+// (`VICTORY_AMBIENT_ALPHA`) No more than a multiple of the light around, in
+// the volume's SH L0 terms, and what is above the light around turned to its
+// colour: the room as the last seconds showed it, and further along the
+// view the surface seen in this direction (a window keeps its daylight).
+[RootSignature(RS)]
+[numthreads(8, 4, 4)]
+void clear_alpha(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    alpha_light.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float3 c = alpha_light[at];
+    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+    float has = dot(c, LUMA);
+    if (has <= 1e-5) return;
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 mean_room = cells[CELLS].rgb;
+    float far = float(at.z) / float(max(d, 1u));
+    float3 room = dot(seen_there, LUMA) > 1e-5 ? lerp(mean_room, seen_there, far) : mean_room;
+    float3 room_sh0 = room * 3.5449077;
+    float room_luma = max(dot(room_sh0, LUMA), 1e-4);
+    float cap = alpha * room_luma;
+    float sky_excess = saturate((has - room_luma) / max(has, 1e-4));
+    float target = min(has, cap);
+    float3 scaled = has > cap ? c * (cap / has) : c;
+    alpha_light[at] = lerp(scaled, room_sh0 * (target / room_luma), sky_excess);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 [RootSignature(RS)]
@@ -749,6 +814,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    alpha: ID3D12PipelineState,
     hold: ID3D12PipelineState,
     miss: ID3D12PipelineState,
     keep_probe: ID3D12PipelineState,
@@ -793,6 +859,7 @@ fn make(
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let alpha = pipeline("ALPHA", s!("clear_alpha"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
     let miss = pipeline("MISS", s!("miss_light"))?;
     let keep_probe = pipeline("PROBE", s!("keep_probe"))?;
@@ -807,6 +874,7 @@ fn make(
         gather,
         raise,
         air,
+        alpha,
         hold,
         miss,
         keep_probe,
@@ -838,6 +906,9 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
+/// Dispatches of [`Role::Alpha`] and [`Role::AlphaFallback`] followed.
+static ALPHA_HELD: AtomicU64 = AtomicU64::new(0);
+
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// (`VICTORY_REFLECT_FIX`) Whether the probes' diffuse light has been kept
@@ -1036,6 +1107,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if matches!(role, Role::Alpha | Role::AlphaFallback) {
+        if constant > 0.0 || alpha() == 0.0 {
+            return false;
+        }
+        let n = ALPHA_HELD.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(?role, size = ?views.size, slices = views.slices, held = n, "the light of transparent things held to the light around (VICTORY_AMBIENT_ALPHA)");
+        }
+    }
     if role == Role::Reflect && reflect() == 0.0 {
         return false;
     }
@@ -1061,7 +1141,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.bounded);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 17];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1081,6 +1161,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = leftover();
     words[14] = reflect_fix().to_bits();
     words[15] = reflect_sky().to_bits();
+    words[16] = alpha().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1088,7 +1169,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -1109,6 +1190,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Alpha | Role::AlphaFallback => {
+                run(&pass.alpha, views.size[0].div_ceil(8), views.size[1].div_ceil(4), views.slices.div_ceil(4))
+            }
             Role::Reflect => run(&pass.hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
@@ -1142,6 +1226,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alpha_volume_is_held_only_when_set() {
+        assert_eq!(alpha_of(None), 0.0);
+        assert_eq!(alpha_of(Some("0")), 0.0);
+        assert_eq!(alpha_of(Some("nan")), 0.0);
+        assert_eq!(alpha_of(Some(" 1.5")), 1.5);
+    }
 
     #[test]
     fn settings() {

@@ -4729,6 +4729,8 @@ impl State {
             Role::Reflect => REFLECTIONS,
             Role::Miss => MISS_LIGHT,
             Role::Screen => SCREEN_REFLECTIONS,
+            Role::Alpha => crate::ambient::ALPHA,
+            Role::AlphaFallback => crate::ambient::ALPHA_FALLBACK,
         };
         // Variants of the miss program bind the rays' image and the depth
         // at other places of their tables than the one found first
@@ -4816,12 +4818,12 @@ impl State {
                 };
                 Some((depth, [seen.Width as u32, seen.Height]))
             }
-            Role::Radiance | Role::Air | Role::Reflect | Role::Screen => None,
+            Role::Radiance | Role::Air | Role::Reflect | Role::Screen | Role::Alpha | Role::AlphaFallback => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha | Role::AlphaFallback) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
