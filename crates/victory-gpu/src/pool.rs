@@ -124,15 +124,48 @@ impl Ripe {
     }
 }
 
+/// Whether a piece goes into the ripe block with the fewest free bytes it
+/// fits in, not the first (`VICTORY_POOL_FULLEST=1`; off unless set;
+/// dakisback2 376d59d): blocks pieces leave then empty out and are given
+/// back, where the first-fit ones stay part-full and their memory stays
+/// committed. Their commit also cuts blocks to 16 MiB (left out).
+fn fullest_first() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FULLEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_FULLEST"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FULLEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`fullest_first`]: pieces placed in another block than first fit
+/// would have taken.
+pub(crate) static FULLEST_PICKED: AtomicU64 = AtomicU64::new(0);
+
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
+    }
+
+    /// Its free bytes, all ranges together.
+    fn bytes(&self) -> u64 {
+        self.1
+    }
+
+    /// Whether `len` bytes at a multiple of `align` fit.
+    fn fits(&self, len: u64, align: u64) -> bool {
+        self.1 >= len && self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
@@ -148,10 +181,12 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
+        self.1 -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -229,13 +264,40 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+        if fullest_first() {
+            // The ripe block with the fewest free bytes it fits in, ones with
+            // something in them before empty ones: blocks that empty out are
+            // given back whole.
+            let mut best: Option<(bool, u64, usize)> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                {
+                    let key = (block.free.whole(BLOCK), block.free.bytes(), i);
+                    if best.is_none_or(|b| key < b) && block.free.fits(len, align) {
+                        best = Some(key);
+                    }
+                }
+            }
+            let first = self.blocks.iter().position(|b| b.as_ref().is_some_and(|b| ripe.is(b) && b.free.fits(len, align)));
+            found = best.and_then(|(_, _, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            if let Some((i, _)) = found
+                && Some(i) != first
             {
-                found = Some((i, start));
-                break;
+                let n = FULLEST_PICKED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() && n >= 16 {
+                    tracing::info!(pieces = n, "pool: a piece placed in a fuller block than the first that fits (VICTORY_POOL_FULLEST)");
+                }
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -582,6 +644,28 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fullest_block_takes_a_piece_with_the_switch() {
+        let prev = TEST_FULLEST.replace(Some(true));
+        let mut pool: Pool<u32> = Pool::new(0);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let q = BLOCK / 4;
+        let mut first: Vec<Piece> = (0..4).map(|_| pool.take(q, 1, 0, make).unwrap().0).collect();
+        let second: Vec<Piece> = (0..3).map(|_| pool.take(q, 1, 0, make).unwrap().0).collect();
+        assert_eq!(pool.blocks(), 2);
+        // The first block three quarters free, the second one quarter.
+        for p in first.drain(..3) {
+            pool.give(p, 0);
+        }
+        let (packed, _, _) = pool.take(q, 1, REST, make).unwrap();
+        assert_eq!(packed.block, second[0].block, "into the fuller block");
+        TEST_FULLEST.set(prev);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
