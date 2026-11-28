@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Whether it is one of [`BVH_INPUTS`].
+    #[cfg(windows)]
+    pub(crate) bvh_input: bool,
     /// `VICTORY_CLEAR_AFTER=<name part>:<root parameter>:<dwords>[:<w>x<h>];...`:
     /// the images of its tables that are set to zero after each dispatch of it
     /// (an experiment's tool: what a program writes without rays is dropped);
@@ -146,6 +149,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                #[cfg(windows)]
+                bvh_input: stage == "compute" && BVH_INPUTS.contains(&&full.to_hex()[..16]),
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
@@ -380,6 +385,79 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
                 && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
                 && std::env::var_os("VICTORY_RT_SKIN").is_none_or(|v| v != "1")
         })
+}
+
+/// The title's compute programs that skin, deform or unpack geometry for the
+/// ray-tracing structures only, by container hash (41 programs; ported from
+/// ZigZagBoi1/ScarlettPort #399): what they write is read by the structure
+/// builder's stages and by nothing else a frame runs.
+#[cfg(windows)]
+const BVH_INPUTS: [&str; 41] = [
+    "023439f44041b689",
+    "1a77e876755eff12",
+    "207bf7d2f14a87e6",
+    "2cb480030989538a",
+    "3cf39f4495b908d0",
+    "409e2cddc90b6d0d",
+    "4518151afe8c6c09",
+    "60b09004fef7f2f1",
+    "64fe9fa3cb71d57f",
+    "6b39336022e5e663",
+    "71ab19b0a4669299",
+    "75bd00da58a1615c",
+    "77edaab306206e9a",
+    "81dc252c4d183e30",
+    "822e62ded676ef45",
+    "827b309e779552d7",
+    "82a2ad6d07417d36",
+    "878933b499cfa14d",
+    "8f9eb68d0c6dd5cf",
+    "904e7a51e3fab26c",
+    "90a0692af4320129",
+    "952fd529dd779b27",
+    "96d1ef386a0ddcfb",
+    "9db486cee396e315",
+    "9ffcaff533995118",
+    "a567b9ef845fb680",
+    "aff8936db59182b7",
+    "b5a672a450b321e2",
+    "b8e420aac4197681",
+    "c7213dc64c67638b",
+    "c7aef9c89f12051f",
+    "c968414adaaeb93d",
+    "ca2c77616107b128",
+    "cb90a66c7fe122aa",
+    "cd34b8dd52ee5c0c",
+    "ced45910ad577dcb",
+    "d28b4922384831fe",
+    "d3022ba8427bc72c",
+    "dd24ff46af3ae6ee",
+    "e06a21f3cea46973",
+    "f16876929fa64f9f",
+];
+
+/// `VICTORY_BVH_INPUT_SKIP=1`: a dispatch of one of [`BVH_INPUTS`] is dropped
+/// while the structure builder does not run (`VICTORY_BVH_BUILDER=1` runs it).
+/// Off by default.
+#[cfg(windows)]
+pub(crate) fn bvh_input_skipped(this: This) -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_BVH_INPUT_SKIP").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    });
+    static SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ON || this.is_null() || !pipeline(this).shaders.iter().any(|s| s.bvh_input) {
+        return false;
+    }
+    SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let frame = crate::frame::current();
+    let last = LOGGED.load(std::sync::atomic::Ordering::Relaxed);
+    if frame >= last + 64 && LOGGED.compare_exchange(last, frame, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+        let n = SKIPS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(target: "victory_gpu::host", "VICTORY_BVH_INPUT_SKIP: {:.1} dispatches a frame of the structure builder's input programs left out (the builder is off), frames {last}-{frame}", n as f64 / (frame - last) as f64);
+    }
+    true
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
