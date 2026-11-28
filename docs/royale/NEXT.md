@@ -74,3 +74,17 @@ The user has legitimate access to the console SDK and keeps it locally. Rule: **
 2. **A proof that a dead descriptor dword reaching an EXEC restore or merge through a join is never read** on the paths that use EXEC. The runtime marker (`VICTORY_DEAD_MARKERS`) is ready to check any candidate rule in game.
 3. **The whole-wave section steps** with `src_scc` and a one-lane EXEC (`wave.rs`).
 4. **Then 0x1c8** (graphics, 10,206 descriptions).
+
+## Helpers (28 Nov evening): who does what
+
+Four more helpers, each with the game and Claude Code, work in parallel on branches `help/<topic>` of the private repo. Briefs in `docs/royale/helpers/`. Every helper reads `common.md` first: setup, own dump, rules, how to report.
+
+| helper | brief | area |
+|---|---|---|
+| earlier helper | `p4-handoff-lane-masks.md` | lane masks, whole-wave sections, waterfall EXEC masks (`structure.rs`, `emit/wave.rs`) |
+| 1 | `helpers/helper-1-descriptor-joins.md` | descriptor dwords reaching joins, EXEC restores and stores (765 minus the waterfall ones, 90 samplers, 34 CBVs) |
+| 2 | `helpers/helper-2-graphics-1c8.md` | 0x1c8: the format, rebuilding, harness, layer path behind `VICTORY_NATIVE_GRAPHICS` |
+| 3 | `helpers/helper-3-culling-chain.md` | the culling family 0x33cb3490 and its pyramid builders; families waiting for their producers |
+| 4 | `helpers/helper-4-verification.md` | soundness review of steps 45-51, tests, small blockers, shortcut 3 |
+
+The owner (with Claude Code) reviews, tests (harness, unit and differential tests, in game) and merges into `k7900`.
