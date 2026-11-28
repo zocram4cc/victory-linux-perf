@@ -285,13 +285,40 @@ fn widest(amd: bool) -> u32 {
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// The PCI vendor of `device`'s adapter, if DXGI tells it.
+fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
+    }
+}
+
+/// Whether `device` gets [`widest`]'s wide dispatches: an AMD card, and with
+/// `VICTORY_INDIRECT_WIDE_NVIDIA=1` (off unless set; dakisback2 72f8316) an
+/// NVIDIA card (vendor 0x10DE) too. They report that at 2560x1440 the screen
+/// probes' tile lists cut to 65,535 left the lowest part of the picture
+/// without its tiles (bright tiles at the floor's edge), and that NVIDIA's
+/// Vulkan takes 2^20 groups in X (`maxComputeWorkGroupCount[0]`).
+fn wide_vendor(device: &ID3D12Device) -> bool {
+    match vendor(device) {
+        Some(0x1002) => true,
+        Some(0x10DE) => {
+            let on = crate::switch::on("VICTORY_INDIRECT_WIDE_NVIDIA");
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(on, widest = widest(on), "an NVIDIA card: indirect dispatches as wide as (VICTORY_INDIRECT_WIDE_NVIDIA)")
+            });
+            on
+        }
+        _ => false,
     }
 }
 
@@ -308,7 +335,7 @@ fn rest() -> u32 {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_vendor(device)), rest());
     // The system's compiler, else DXC (Wine's compiler refuses the clamp).
     let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))
         .inspect_err(|e| tracing::warn!(error = %e, "argument clamp did not compile"))?;
@@ -3023,9 +3050,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if !wide_vendor(&gpu.device) || widest(true) == 65_535 {
+            eprintln!("wide indirect dispatches: not checked on this card (vendor {:?})", vendor(&gpu.device));
             return;
         }
+        eprintln!("wide indirect dispatches: checked on this card (vendor {:?})", vendor(&gpu.device));
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
         let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
