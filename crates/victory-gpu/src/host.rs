@@ -8744,7 +8744,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>, split: bool) -> Vec<(usize, u
     let mut at: ByCopy<usize> = ByCopy::default();
     // (Copy, the ranges refreshed in front of it), in the order they come, and
     // the part that gave it to shaders last.
-    let mut spans: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut spans: Vec<(usize, Front)> = Vec::new();
     let mut given: Vec<u32> = Vec::new();
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
@@ -8755,19 +8755,19 @@ fn front_spans(steps: impl Iterator<Item = Touch>, split: bool) -> Vec<(usize, u
                     last
                 } else {
                     *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, Vec::new()));
+                        spans.push((copy, Front::None));
                         given.push(0);
                         spans.len() - 1
                     })
                 };
                 last = i;
                 if given[i] != part {
-                    front_join(&mut spans[i].1, from, to, split);
+                    spans[i].1.join(from, to, split);
                 }
             }
             Touch::Write(copy) => {
                 let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, Vec::new()));
+                    spans.push((copy, Front::None));
                     given.push(0);
                     spans.len() - 1
                 });
@@ -8782,12 +8782,12 @@ fn front_spans(steps: impl Iterator<Item = Touch>, split: bool) -> Vec<(usize, u
 
 /// The copies' ranges as spans `(copy, from, to)`, each copy's in order, the
 /// empty ones left out.
-fn flat_spans(spans: Vec<(usize, Vec<(usize, usize)>)>) -> Vec<(usize, usize, usize)> {
-    let mut flat = Vec::with_capacity(spans.iter().map(|s| s.1.len()).sum::<usize>());
+fn flat_spans(spans: Vec<(usize, Front)>) -> Vec<(usize, usize, usize)> {
+    let mut flat = Vec::with_capacity(spans.iter().map(|s| s.1.ranges().len()).sum::<usize>());
     flat.extend(
         spans
-            .into_iter()
-            .flat_map(|(copy, ranges)| ranges.into_iter().map(move |(from, to)| (copy, from, to)))
+            .iter()
+            .flat_map(|(copy, ranges)| ranges.ranges().iter().map(move |&(from, to)| (*copy, from, to)))
             .filter(|s| s.1 < s.2),
     );
     flat
@@ -8844,7 +8844,7 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
 fn fold_touches(touches: impl Iterator<Item = Touch>, split: bool) -> Vec<(usize, usize, usize, bool)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     // (Copy, its ranges before the first write, written)
-    let mut copies: Vec<(usize, Vec<(usize, usize)>, bool)> = Vec::new();
+    let mut copies: Vec<(usize, Front, bool)> = Vec::new();
     let mut last = usize::MAX;
     for touch in touches {
         let (key, range) = match touch {
@@ -8857,24 +8857,25 @@ fn fold_touches(touches: impl Iterator<Item = Touch>, split: bool) -> Vec<(usize
             last
         } else {
             *at.entry(key).or_insert_with(|| {
-                copies.push((key, Vec::new(), false));
+                copies.push((key, Front::None, false));
                 copies.len() - 1
             })
         };
         last = i;
         let c = &mut copies[i];
         match range {
-            Some((from, to)) if !c.2 => front_join(&mut c.1, from, to, split),
+            Some((from, to)) if !c.2 => c.1.join(from, to, split),
             Some(_) => {}
             None => c.2 = true,
         }
     }
-    let mut out = Vec::with_capacity(copies.iter().map(|c| c.1.len() + usize::from(c.2)).sum::<usize>());
-    out.extend(copies.into_iter().flat_map(|(key, ranges, written)| {
+    let mut out = Vec::with_capacity(copies.iter().map(|c| c.1.ranges().len() + usize::from(c.2)).sum::<usize>());
+    out.extend(copies.iter().flat_map(|(key, ranges, written)| {
         ranges
-            .into_iter()
-            .map(move |(from, to)| (key, from, to, false))
-            .chain(written.then_some((key, usize::MAX, 0, true)))
+            .ranges()
+            .iter()
+            .map(move |&(from, to)| (*key, from, to, false))
+            .chain(written.then_some((*key, usize::MAX, 0, true)))
     }));
     out
 }
@@ -8884,7 +8885,7 @@ fn fold_touches(touches: impl Iterator<Item = Touch>, split: bool) -> Vec<(usize
 /// in the same order (`front_tests`).
 fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize], split: bool) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
-    let mut spans: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut spans: Vec<(usize, Front)> = Vec::new();
     let mut given: Vec<u32> = Vec::new();
     let mut part = 1;
     for (n, copies) in lists.enumerate() {
@@ -8893,14 +8894,14 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
         }
         for &(key, from, to, written) in copies {
             let i = *at.entry(key).or_insert_with(|| {
-                spans.push((key, Vec::new()));
+                spans.push((key, Front::None));
                 given.push(0);
                 spans.len() - 1
             });
             // What the list refreshes before it writes the copy counts unless
             // an earlier list of this part gave the copy to shaders.
             if given[i] != part && from < to {
-                front_join(&mut spans[i].1, from, to, split);
+                spans[i].1.join(from, to, split);
             }
             if written {
                 given[i] = part;
@@ -8926,7 +8927,32 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{Front, Touch, fold_touches, front_join, front_spans, join_keys};
+
+    /// A copy's ranges joined one at a time without a vector while there is one
+    /// are the ranges `front_join` makes, whatever comes (near, apart, empty,
+    /// past 256 of them).
+    #[test]
+    fn ranges_without_a_vector_are_front_joins() {
+        let mut seed = 0x51ed_2701_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for split in [false, true] {
+            for _ in 0..5000 {
+                let (mut want, mut got) = (Vec::new(), Front::None);
+                let step = [1, 30_000, 70_000, 200_000][next(4)];
+                for _ in 0..next(300) {
+                    let from = next(1000) * step;
+                    let to = from + next(3) * next(90_000);
+                    front_join(&mut want, from, to, split);
+                    got.join(from, to, split);
+                    assert_eq!(got.ranges(), &want[..], "split {split}");
+                }
+            }
+        }
+    }
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
@@ -9726,6 +9752,47 @@ fn front_join(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize, split: b
         }
     } else if from < to {
         add_range(ranges, from, to);
+    }
+}
+
+/// A copy's ranges as [`front_join`] makes them, without a heap allocation
+/// while there is one range, as there is for nearly every copy: the planning
+/// of a submission's front made a vector for each of ~9,800 copies a frame,
+/// several times over (sampler sc-pf1: allocations ~12 % of the submitting
+/// thread).
+#[derive(Debug, Default)]
+enum Front {
+    #[default]
+    None,
+    One([(usize, usize); 1]),
+    Many(Vec<(usize, usize)>),
+}
+
+impl Front {
+    fn join(&mut self, from: usize, to: usize, split: bool) {
+        const NEAR: usize = 64 << 10;
+        match self {
+            Front::Many(ranges) => front_join(ranges, from, to, split),
+            Front::None if !split || from < to => *self = Front::One([(from, to)]),
+            Front::None => {}
+            Front::One([r]) if !split || (from < to && r.1.saturating_add(NEAR) >= from && r.0 <= to.saturating_add(NEAR)) => {
+                *r = (r.0.min(from), r.1.max(to));
+            }
+            Front::One([r]) if from < to => {
+                let mut ranges = vec![*r];
+                add_range(&mut ranges, from, to);
+                *self = Front::Many(ranges);
+            }
+            Front::One(_) => {}
+        }
+    }
+
+    fn ranges(&self) -> &[(usize, usize)] {
+        match self {
+            Front::None => &[],
+            Front::One(r) => r,
+            Front::Many(ranges) => ranges,
+        }
     }
 }
 
