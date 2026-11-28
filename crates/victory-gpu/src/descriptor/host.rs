@@ -304,11 +304,6 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// What each of `kept` holds, as its raw pointer (0: nothing), written
-    /// under the slot's lock: a slot made for the same resource again, as most
-    /// are, is told so without the lock (sampler sc-pf1: `keep` ~6 % of the
-    /// recording threads' samples).
-    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, DynamicBits)>,
@@ -2110,7 +2105,6 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3350,18 +3344,13 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
-        use windows::core::Interface;
-        let raw = resource.map_or(0, |r| r.as_raw() as usize);
-        // The same again: nothing to retire.
-        if self.kept_raw[index as usize].load(std::sync::atomic::Ordering::Acquire) == raw {
-            return;
-        }
         let old = {
+            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
             }
-            self.kept_raw[index as usize].store(raw, std::sync::atomic::Ordering::Release);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
