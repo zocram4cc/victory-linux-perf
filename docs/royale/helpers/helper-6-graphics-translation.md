@@ -4,6 +4,8 @@ Read `common.md` first, then `helper-2-graphics-1c8.md`. Helper 2 works out the 
 
 You and helper 2 share the 0x1c8 front. Agree through the owner on the format and the harness (`examples/p4_gfx.rs`, helper 2's). Until it exists, work straight from the code in the dump.
 
+**Also not yours: the primitive shader stage (NGG) as a whole** (stage data, mapping to a host mesh shader). Helper 7 owns it (`helper-7-primitive-shaders.md`): 70 % of the 0x1c8 pipelines. You cover the vertex and pixel stages' instructions, and the instructions inside primitive shaders that are not stage-specific (ALU, memory, image), coordinating with helper 7.
+
 **Not yours:**
 - the joins proofs (helper 1);
 - lane masks, whole-wave sections, waterfall EXEC masks (`structure.rs`, `emit/wave.rs`: the earlier helper's). If a graphics program stops on one of those, count it and hand it on.

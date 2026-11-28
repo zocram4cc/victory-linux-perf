@@ -107,5 +107,6 @@ Keep it short and concrete.
 | helper 4 | verification: soundness review of recent steps, tests, small blockers | tests, small fixes in `emit/lower.rs` |
 | helper 5 | visual artefacts (intro, water and shadow flicker, black textures, pop-in causes other than culling): triage with captures, fixes in the layer | `crates/victory-gpu` outside the P.4 and port-1 paths; `docs/royale/artefacts/` |
 | helper 6 | 0x1c8 code: the graphics stages' instructions and shapes the translator does not handle yet (with helper 2 on the 0x1c8 front) | `crates/victory-shader/src/emit/` graphics lowering; `docs/royale/p4-1c8-code.md` |
+| helper 7 | the primitive shader stage (NGG, 70 % of 0x1c8): stage data, mapping to a host mesh shader | `native.rs` (merged-stage data), `emit` (primitive stage); `docs/royale/p4-1c8-primitive.md` |
 
 If your work needs a change in someone else's files, say so in your report instead of making it.
