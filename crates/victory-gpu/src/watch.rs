@@ -2323,6 +2323,8 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`alike_books`] (in verify mode), for what this thread does.
+    pub(crate) static ALIKE_BOOKS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`clean_fast`] (in verify mode), for what this thread does.
     pub(crate) static CLEAN_FAST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`one_wave`], for what this thread does.
@@ -3079,6 +3081,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    alike_forget(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -4224,6 +4227,9 @@ fn change(kind: usize, block: usize, n: usize, protect: u32, old: &mut u32) -> b
         // What was there was not read-only or read-write: the map changed.
         victory_core::mapping::changed();
     }
+    if !done || !matches!(protect, PAGE_READONLY | PAGE_READWRITE) || !matches!(*old, PAGE_READONLY | PAGE_READWRITE) {
+        alike_forget(block * BLOCK, n * BLOCK);
+    }
     PROTECTS[kind].fetch_add(1, Relaxed);
     PROTECTS[kind + 1].fetch_add(n as u64, Relaxed);
     PROTECTS[kind + 2].fetch_add(u64::from(!done), Relaxed);
@@ -4299,6 +4305,88 @@ fn not_a_view(at: usize, bytes: usize, kind: u32, protection: u32) {
 /// was (code, memory the title protects itself, nothing); with
 /// [`views_only`], nor is memory that is no view.
 fn alike(first: usize, last: usize) -> usize {
+    let books = alike_books();
+    if books != Books::Off && ALIKE.any(first, first + 1) {
+        // From the books: blocks a query found alike since nothing changed
+        // them but our own protections (read-only or read-write, [`PROTECTED`]).
+        let ro = PROTECTED.any(first, first + 1);
+        let mut n = 0;
+        while first + n < last && ALIKE.any(first + n, first + n + 1) && PROTECTED.any(first + n, first + n + 1) == ro {
+            n += 1;
+        }
+        let given = ALIKE_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if given.is_power_of_two() && given >= 1 << 12 {
+            tracing::info!(given, verified = books == Books::Verify, differing = ALIKE_COUNTS[1].load(std::sync::atomic::Ordering::Relaxed), "VICTORY_ALIKE_BOOKS: blocks found alike from the books, without a query, since the start");
+        }
+        if books == Books::On {
+            return n;
+        }
+        let asked = alike_asked(first, last);
+        if asked < n {
+            let differing = ALIKE_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if differing <= 8 || differing.is_power_of_two() {
+                tracing::error!(block = format_args!("{:#x}", first * BLOCK), books = n, asked, differing, "VICTORY_ALIKE_BOOKS: the books say more blocks are alike than the query");
+            }
+        }
+        return asked;
+    }
+    let n = alike_asked(first, last);
+    if books != Books::Off {
+        (first..first + n).for_each(|block| ALIKE.set(block));
+    }
+    n
+}
+
+/// `VICTORY_ALIKE_BOOKS=1` (off by default; A/B-able by that name; `verify`:
+/// both, the query's answer given, a line if the books ever claim more):
+/// [`alike`] answers from [`ALIKE`] without a query of Windows (a
+/// `VirtualQuery` under Wine's memory lock) for blocks a query found alike and
+/// nothing has changed since but our own protections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Books {
+    Off,
+    On,
+    Verify,
+}
+
+fn alike_books() -> Books {
+    static MODE: std::sync::LazyLock<Books> = std::sync::LazyLock::new(|| match std::env::var("VICTORY_ALIKE_BOOKS").as_deref() {
+        Ok("1") => Books::On,
+        Ok("verify") => Books::Verify,
+        _ => Books::Off,
+    });
+    #[cfg(test)]
+    if ALIKE_BOOKS_IN_TEST.get() {
+        return Books::Verify;
+    }
+    match crate::ab::pick("VICTORY_ALIKE_BOOKS") {
+        Some(false) => Books::Off,
+        Some(true) if *MODE == Books::Off => Books::On,
+        _ => *MODE,
+    }
+}
+
+/// Blocks a query found alike (plain read-only or read-write, committed, a
+/// view), whose protection only we have changed since, between read-only and
+/// read-write ([`alike_books`]).
+static ALIKE: Bits = Bits::new();
+/// Answers [`alike`] gave from its books, and (verify mode) those the query
+/// did not confirm.
+static ALIKE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What the books know of `[at, at + len)` no longer holds: its mapping or
+/// protection changed by another hand than ours.
+fn alike_forget(at: usize, len: usize) {
+    (at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).for_each(|block| ALIKE.clear(block));
+}
+
+/// The title is about to change the protection of `[at, at + len)` itself.
+pub fn title_memory_protecting(at: usize, len: usize) {
+    alike_forget(at, len.max(1));
+}
+
+/// [`alike`] by a query of Windows.
+fn alike_asked(first: usize, last: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
@@ -5430,6 +5518,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    alike_forget(at, if len == 0 { allocation_end(at, at).saturating_sub(at).max(1) } else { len });
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -5502,6 +5591,7 @@ fn forget_views(first: usize, last: usize) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> HeldGuards {
+    alike_forget(at, len.max(1));
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -7297,6 +7387,40 @@ mod tests {
             }
         }
         assert_eq!(set.range(5..usize::MAX).next(), other.range(5..).next().copied());
+    }
+
+    /// `VICTORY_ALIKE_BOOKS`: guarding again, blocks found alike before are
+    /// answered from the books; one the title protected itself meanwhile is
+    /// asked of Windows again, and the books never claim more than it says.
+    #[test]
+    fn the_books_of_alike_blocks_agree_with_windows() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+        const SIZE: usize = 4 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        ALIKE_BOOKS_IN_TEST.set(true);
+        let (given, differing) = (ALIKE_COUNTS[0].load(Relaxed), ALIKE_COUNTS[1].load(Relaxed));
+        let ask = |at: usize| writes(at, at + SIZE, true).expect("a view");
+        ask(one);
+        // SAFETY: the first view, guarded: written, so it is opened again.
+        unsafe { ((one + 8) as *mut u8).write(1) };
+        ask(one);
+        assert!(ALIKE_COUNTS[0].load(Relaxed) > given, "answered from the books");
+        // A block written (opened), then made inaccessible by the title itself:
+        // guarding it again asks Windows, which says it is not alike.
+        // SAFETY: as above.
+        unsafe { ((one + 2 * BLOCK + 8) as *mut u8).write(2) };
+        let mut old = 0;
+        title_memory_protecting(one + 2 * BLOCK, BLOCK);
+        // SAFETY: our view.
+        assert_ne!(unsafe { VirtualProtect((one + 2 * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut old) }, 0);
+        ask(one);
+        ALIKE_BOOKS_IN_TEST.set(false);
+        let mut back = 0;
+        // SAFETY: our view.
+        unsafe { VirtualProtect((one + 2 * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut back) };
+        drop_views(section, &[one, two], SIZE);
+        assert_eq!(ALIKE_COUNTS[1].load(Relaxed), differing, "the books never claim more than Windows");
     }
 
     /// What is known of a block by its bit is so at every view of its page:

@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -2878,6 +2878,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     victory_core::mapping::changing(|| unsafe { VirtualFree(address, size, kind) })
 }
 
+/// The title's own `VirtualProtect`: the guards' books of what is alike there
+/// no longer hold (`victory_gpu::title_memory_protecting`).
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    victory_gpu::title_memory_protecting(address as usize, size);
+    // SAFETY: the title's own arguments.
+    victory_core::mapping::changing(|| unsafe { VirtualProtect(address, size, protect, old) })
+}
+
 /// The title's own `VirtualAlloc`: the host would pass that call through
 /// unseen, so the change is recorded here (see [`module`]).
 extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
@@ -2903,6 +2911,11 @@ pub(crate) fn module() -> HleModule {
     ];
     // The title's VirtualAlloc comes here only where the cache keeps answers
     // (`VICTORY_MAPPED_CACHE=1`); else the host serves it as before.
+    // The title's VirtualProtect comes here only where the guards keep books of
+    // protections (`VICTORY_ALIKE_BOOKS`); else the host serves it as before.
+    if std::env::var_os("VICTORY_ALIKE_BOOKS").is_some() || std::env::var("VICTORY_AB").is_ok_and(|v| v.contains("VICTORY_ALIKE_BOOKS")) {
+        exports.push(crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize });
+    }
     if victory_core::mapping::cached() {
         exports.push(crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize });
     }
