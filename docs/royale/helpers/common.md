@@ -106,5 +106,6 @@ Keep it short and concrete.
 | helper 3 | the culling chain: the occlusion-culling family `0x33cb3490` and the programs that build the depth pyramid it reads (objects appearing and vanishing) | analysis and in-game checks; fixes proposed to the owner of each file |
 | helper 4 | verification: soundness review of recent steps, tests, small blockers | tests, small fixes in `emit/lower.rs` |
 | helper 5 | visual artefacts (intro, water and shadow flicker, black textures, pop-in causes other than culling): triage with captures, fixes in the layer | `crates/victory-gpu` outside the P.4 and port-1 paths; `docs/royale/artefacts/` |
+| helper 6 | 0x1c8 code: the graphics stages' instructions and shapes the translator does not handle yet (with helper 2 on the 0x1c8 front) | `crates/victory-shader/src/emit/` graphics lowering; `docs/royale/p4-1c8-code.md` |
 
 If your work needs a change in someone else's files, say so in your report instead of making it.

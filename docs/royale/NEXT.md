@@ -87,5 +87,6 @@ Four more helpers, each with the game and Claude Code, work in parallel on branc
 | 3 | `helpers/helper-3-culling-chain.md` | the culling family 0x33cb3490 and its pyramid builders; families waiting for their producers |
 | 4 | `helpers/helper-4-verification.md` | soundness review of steps 45-51, tests, small blockers, shortcut 3 |
 | 5 | `helpers/helper-5-visual-artefacts.md` | visual artefacts: intro/water/shadow flicker, black textures, pop-in causes other than culling; layer fixes, translation blockers handed on |
+| 6 | `helpers/helper-6-graphics-translation.md` | 0x1c8 code: census of the graphics programs' opcodes and shapes, exact lowering of the missing ones (with helper 2) |
 
 The owner (with Claude Code) reviews, tests (harness, unit and differential tests, in game) and merges into `k7900`.
