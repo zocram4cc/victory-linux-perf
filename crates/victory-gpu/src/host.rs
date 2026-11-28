@@ -9508,6 +9508,11 @@ impl Batch {
         note_refresh_copies(spans.iter().map(|s| &s.0));
         #[cfg(feature = "diagnostics")]
         let wall = std::time::Instant::now();
+        if refresh_big_first() {
+            // The longest pieces first: the others fill in around them, and no
+            // long one is left for the end while the other threads wait.
+            spans.sort_by_cached_key(|(_, ranges)| std::cmp::Reverse(ranges.iter().map(|&(from, to)| to - from).sum::<usize>()));
+        }
         const SPAN_CHUNK: usize = 32;
         let span_chunks = spans.len().div_ceil(SPAN_CHUNK);
         crate::shadow::wide_each(due.len() + span_chunks, move |i| {
@@ -9763,6 +9768,17 @@ impl Batch {
 fn refresh_ranges() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("VICTORY_REFRESH_RANGES").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Whether a submission's refreshes in front are handed to the threads the
+/// longest first (`VICTORY_REFRESH_BIG_FIRST=1`; off by default). In the
+/// order they come a long one is often taken last, and the submitting
+/// thread waits for it with the other threads idle (timeline sc-tl1: 5 ms a
+/// frame waiting for helpers, helpers busy 2 of 4 on average).
+fn refresh_big_first() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_REFRESH_BIG_FIRST").is_some_and(|v| v == "1"));
     *ON
 }
 
