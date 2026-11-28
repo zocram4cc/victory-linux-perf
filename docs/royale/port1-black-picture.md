@@ -112,7 +112,7 @@ Six runs: one mapping every time (`/proc/<pid>/maps`), marks 30/30, picture righ
 
   Log lines: "marks the card read back on the pages just opened seen=N marked=M",
   "the card never read the private pages".
-- **`check`, every frame-rate line:** 12 pieces of 256 bytes holding something are
+- **`check`, every frame-rate line, off by default (`VICTORY_PORT_CHECK=periodic`; it costs 30-130 ms a pass, a hitch every 5 s):** 12 pieces of 256 bytes holding something are
   compared, card against PC. "renderer port 1 check: the card reads other bytes than
   the PC has" means the card lost the memory while the run was going.
 - `VICTORY_PORT_CHECK=0` turns both off.
