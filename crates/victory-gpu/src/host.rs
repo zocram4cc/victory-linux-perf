@@ -1365,6 +1365,11 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_GPU_BREADCRUMBS=1`: markers the card writes before
+    /// each draw, dispatch and pipeline bind, and what each was
+    /// ([`HostList::gpu_breadcrumb`]).
+    #[cfg(feature = "diagnostics")]
+    breadcrumbs: Mutex<Breadcrumbs>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4210,11 +4215,47 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
+                let mut removed = false;
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        removed = host.wait_fence_event(event, |elapsed| {
+                            // SAFETY: a plain query.
+                            let completed = unsafe { host.fence.GetCompletedValue() };
+                            let line = line();
+                            let (runs, flights) = stuck_runs(&line, Some(target));
+                            let per_list: Vec<(usize, std::collections::BTreeSet<String>)> = runs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, l)| (i, l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+                                .collect();
+                            tracing::warn!(
+                                target,
+                                completed,
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                flights_in_line = flights,
+                                target_lists = runs.len(),
+                                ?per_list,
+                                "relay fence wait stalled; the card may have hung{}",
+                                breadcrumb_report(&runs)
+                            );
+                        });
                     })
                 };
+                if removed {
+                    let line = line();
+                    let (runs, flights) = stuck_runs(&line, None);
+                    let pipelines: std::collections::BTreeSet<String> = runs
+                        .iter()
+                        .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                        .collect();
+                    fail(format_args!(
+                        "host GPU device removed while waiting for relay fence {target} ({flights} flights, {} lists, pipelines {pipelines:?}){}{}{}",
+                        runs.len(),
+                        breadcrumb_report(&runs),
+                        host.removal_data(&runs),
+                        last_notes(&runs)
+                    ));
+                }
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -4882,6 +4923,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                breadcrumbs: Mutex::default(),
             })
         }
     }
@@ -5599,7 +5642,11 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    if self.wait_fence_event(event, |elapsed| {
+                        tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "relay fetch on the copy queue: its fence wait stalled; the card may have hung");
+                    }) {
+                        return Err(self.device.GetDeviceRemovedReason().unwrap_err());
+                    }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5614,7 +5661,11 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                if self.wait_fence_event(event, |elapsed| {
+                    tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "relay fetch on the direct queue: its fence wait stalled; the card may have hung");
+                }) {
+                    return Err(self.device.GetDeviceRemovedReason().unwrap_err());
+                }
                 Ok(after)
             })()
         };
@@ -6182,7 +6233,9 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            let _ = self.wait_fence_event(self.event, |elapsed| {
+                                tracing::warn!(elapsed_ms = elapsed.as_millis() as u64, "settle: the fence wait stalled; the card may have hung");
+                            });
                             stood(waiting);
                             working(true);
                         }
@@ -6671,7 +6724,19 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        let _ = self.wait_fence_event(self.event, |elapsed| {
+                            let pipelines: std::collections::BTreeSet<String> = runs
+                                .iter()
+                                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                .collect();
+                            tracing::warn!(
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                lists = runs.len(),
+                                ?pipelines,
+                                "a submission sent at once: its fence wait stalled; the card may have hung{}",
+                                breadcrumb_report(runs)
+                            );
+                        });
                         stood(started);
                         working(true);
                     }
@@ -6797,6 +6862,36 @@ impl Host {
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (or, in
     /// lists that never started, the pipelines they bind).
+    /// Waits on `event` (set with `SetEventOnCompletion`) in slices of two
+    /// seconds, asking between them whether the device was removed, so a
+    /// hang of the card (as an NVIDIA Xid 109 under vkd3d-proton) is reported
+    /// at once instead of the title's hang watch ending the process 30 s on
+    /// without a word; `on_stall` is called once after 8 s (dakisback2
+    /// dd31171, b0cb6ef). Whether the device was removed. On a card that
+    /// answers it costs nothing but the wait it replaces.
+    fn wait_fence_event(&self, event: HANDLE, mut on_stall: impl FnMut(std::time::Duration)) -> bool {
+        const SLICE_MS: u32 = 2_000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        let started = std::time::Instant::now();
+        let mut warned = false;
+        loop {
+            // SAFETY: an event handle the caller owns.
+            let rc = unsafe { WaitForSingleObject(event, SLICE_MS) }.0;
+            if rc != WAIT_TIMEOUT {
+                return false;
+            }
+            // SAFETY: a plain query.
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if !warned && elapsed >= std::time::Duration::from_secs(8) {
+                warned = true;
+                on_stall(elapsed);
+            }
+        }
+    }
+
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             return String::new();
@@ -7174,6 +7269,8 @@ impl HostList {
             }
         }
         // SAFETY: our list.
+        #[cfg(feature = "diagnostics")]
+        self.close_breadcrumbs();
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
@@ -7222,6 +7319,8 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.reset_breadcrumbs();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -10795,6 +10894,281 @@ impl Host {
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (diagnostics, with
 /// `VICTORY_D3D12_DRED`).
+/// Whether the card writes markers before each draw, dispatch and pipeline
+/// bind (`WriteBufferImmediate`), so that a fence that does not come names
+/// the step its list stopped at where there is no device-removed data
+/// (vkd3d-proton): `VICTORY_GPU_BREADCRUMBS=1`, diagnostics builds only
+/// (dakisback2 b0cb6ef).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn gpu_breadcrumbs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_BREADCRUMBS"))
+}
+
+/// A mapped read-back buffer of a 64-byte line per list: the markers in
+/// and out ([`gpu_breadcrumbs_on`]).
+#[cfg(feature = "diagnostics")]
+struct BreadPool {
+    _buffer: ID3D12Resource,
+    gpu_va: u64,
+    cpu: usize,
+    next: AtomicU32,
+    free: Mutex<Vec<u32>>,
+}
+
+#[cfg(feature = "diagnostics")]
+const BREAD_SLOTS: u32 = 4096;
+#[cfg(feature = "diagnostics")]
+const BREAD_STRIDE: u64 = 64;
+
+#[cfg(feature = "diagnostics")]
+static BREAD_POOL: OnceLock<Option<BreadPool>> = OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+fn bread_pool() -> Option<&'static BreadPool> {
+    BREAD_POOL
+        .get_or_init(|| {
+            let device = &host()?.device;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(BREAD_SLOTS) * BREAD_STRIDE,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a plain read-back buffer, in the copy destination state
+            // for good, mapped for the process's life.
+            let made = unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                    .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+            };
+            if let Err(e) = made {
+                tracing::warn!(error = %e, "no buffer for the card's breadcrumbs");
+                return None;
+            }
+            let buffer = buffer?;
+            // SAFETY: the buffer is mapped over all its bytes.
+            let gpu_va = unsafe {
+                std::ptr::write_bytes(data.cast::<u8>(), 0, (u64::from(BREAD_SLOTS) * BREAD_STRIDE) as usize);
+                buffer.GetGPUVirtualAddress()
+            };
+            tracing::info!(slots = BREAD_SLOTS, "the card writes breadcrumbs (VICTORY_GPU_BREADCRUMBS)");
+            Some(BreadPool { _buffer: buffer, gpu_va, cpu: data as usize, next: AtomicU32::new(0), free: Mutex::new(Vec::new()) })
+        })
+        .as_ref()
+}
+
+#[cfg(feature = "diagnostics")]
+struct BreadSlot {
+    slot: u32,
+    gpu_va: u64,
+    cpu: *mut u32,
+}
+
+// SAFETY: a slot is one list's alone, behind its mutex, in the mapped
+// buffer that lives as long as the process.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for BreadSlot {}
+
+#[cfg(feature = "diagnostics")]
+impl BreadSlot {
+    fn alloc() -> Option<Self> {
+        let pool = bread_pool()?;
+        let slot = pool.free.lock().unwrap_or_else(|e| e.into_inner()).pop().or_else(|| {
+            let s = pool.next.fetch_add(1, Ordering::Relaxed);
+            (s < BREAD_SLOTS).then_some(s)
+        })?;
+        let offset = u64::from(slot) * BREAD_STRIDE;
+        let slot = Self { slot, gpu_va: pool.gpu_va + offset, cpu: (pool.cpu + offset as usize) as *mut u32 };
+        slot.zero();
+        Some(slot)
+    }
+
+    fn zero(&self) {
+        // SAFETY: this slot's two words in the mapped buffer.
+        unsafe {
+            std::ptr::write_volatile(self.cpu, 0);
+            std::ptr::write_volatile(self.cpu.add(1), 0);
+        }
+    }
+
+    fn read(&self) -> (u32, u32) {
+        // SAFETY: as above.
+        unsafe { (std::ptr::read_volatile(self.cpu), std::ptr::read_volatile(self.cpu.add(1))) }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for BreadSlot {
+    fn drop(&mut self) {
+        if let Some(pool) = BREAD_POOL.get().and_then(Option::as_ref) {
+            pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+struct BreadStep {
+    kind: &'static str,
+    pipe: u16,
+    args: [u32; 3],
+}
+
+/// A list's breadcrumbs: its slot, the pipelines named, the steps marked.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Breadcrumbs {
+    slot: Option<BreadSlot>,
+    names: Vec<String>,
+    steps: Vec<BreadStep>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl HostList {
+    /// With [`gpu_breadcrumbs_on`]: a marker pair before a draw, dispatch
+    /// or pipeline bind (in: this step, out: the one before), and what the
+    /// step is.
+    pub(crate) fn gpu_breadcrumb(&self, kind: &'static str, pipeline: &str, args: [u32; 3]) {
+        if !gpu_breadcrumbs_on() {
+            return;
+        }
+        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+            return;
+        };
+        let mut bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        if bc.slot.is_none() {
+            bc.slot = BreadSlot::alloc();
+        }
+        let Some(va) = bc.slot.as_ref().map(|s| s.gpu_va) else {
+            return;
+        };
+        let pipe = if pipeline.is_empty() {
+            u16::MAX
+        } else if let Some(i) = bc.names.iter().rposition(|n| n == pipeline) {
+            i as u16
+        } else if bc.names.len() < usize::from(u16::MAX) {
+            bc.names.push(pipeline.to_owned());
+            (bc.names.len() - 1) as u16
+        } else {
+            u16::MAX
+        };
+        bc.steps.push(BreadStep { kind, pipe, args });
+        let step = bc.steps.len() as u32;
+        let params = [
+            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va, Value: step },
+            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va + 4, Value: step - 1 },
+        ];
+        let modes = [D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT];
+        // SAFETY: an open list; `va` lies in the read-back buffer, in the
+        // copy destination state for good.
+        unsafe { list2.WriteBufferImmediate(params.len() as u32, params.as_ptr(), Some(modes.as_ptr())) };
+    }
+
+    /// The last marker out, so that a list that ran reads out = steps.
+    fn close_breadcrumbs(&self) {
+        if !gpu_breadcrumbs_on() {
+            return;
+        }
+        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+            return;
+        };
+        let bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(slot), total) = (bc.slot.as_ref(), bc.steps.len() as u32) else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        let param = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: slot.gpu_va + 4, Value: total };
+        let mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        // SAFETY: as above.
+        unsafe { list2.WriteBufferImmediate(1, &param, Some(&mode)) };
+    }
+
+    fn reset_breadcrumbs(&self) {
+        if !gpu_breadcrumbs_on() {
+            return;
+        }
+        let mut bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        bc.names.clear();
+        bc.steps.clear();
+        if let Some(slot) = &bc.slot {
+            slot.zero();
+        }
+    }
+
+    /// Where the list stands by its markers: done, not started, or stuck
+    /// between which steps.
+    fn breadcrumb_summary(&self) -> Option<String> {
+        let bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        let total = bc.steps.len() as u32;
+        if total == 0 {
+            return None;
+        }
+        let (marker_in, marker_out) = bc.slot.as_ref().map_or((0, 0), BreadSlot::read);
+        if marker_out >= total {
+            return Some(format!("done({marker_out}/{total})"));
+        }
+        if marker_in == 0 && marker_out == 0 {
+            return Some(format!("unstarted(0/{total})"));
+        }
+        let step = |n: u32| {
+            let s = &bc.steps[(n - 1) as usize];
+            let pipe = bc.names.get(usize::from(s.pipe)).map_or("", String::as_str);
+            format!("#{n}:{} {pipe} ({},{},{})", s.kind, s.args[0], s.args[1], s.args[2])
+        };
+        let (from, to) = (marker_out.max(1), (marker_out + 4).min(total));
+        let mut around: Vec<String> = (from..=to).map(step).collect();
+        if marker_in > to && marker_in <= total {
+            around.push(format!("... in={}", step(marker_in)));
+        }
+        Some(format!("STUCK(in={marker_in}, out={marker_out}/{total}, around=[{}])", around.join(" | ")))
+    }
+}
+
+/// The lists of the flights in `line` (of the one signalling `target`
+/// alone, if it is there), and how many flights there are.
+fn stuck_runs<'a>(line: &'a Line, target: Option<u64>) -> (Vec<&'a HostList>, usize) {
+    let flights: Vec<&Flight> = line
+        .line
+        .iter()
+        .filter_map(|l| match l {
+            Late::Run(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    let stuck: Vec<&Flight> = flights.iter().copied().filter(|f| Some(f.fence) == target).collect();
+    let inspect = if stuck.is_empty() { &flights } else { &stuck };
+    let runs = inspect.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+    (runs, flights.len())
+}
+
+/// With `VICTORY_GPU_BREADCRUMBS=1` (diagnostics builds): where each of
+/// `runs` stands by its markers on the card ([`HostList::gpu_breadcrumb`]).
+fn breadcrumb_report(runs: &[&HostList]) -> String {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !gpu_breadcrumbs_on() {
+            return String::new();
+        }
+        let parts: Vec<String> =
+            runs.iter().enumerate().filter_map(|(i, r)| r.breadcrumb_summary().map(|s| format!("list[{i}]={s}"))).collect();
+        if parts.is_empty() { "; breadcrumbs: none".to_owned() } else { format!("; breadcrumbs: [{}]", parts.join("; ")) }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = runs;
+        String::new()
+    }
+}
+
 fn last_notes(runs: &[&HostList]) -> String {
     #[cfg(feature = "diagnostics")]
     {
