@@ -2082,16 +2082,42 @@ fn adaptive_targets() -> bool {
 
 /// The most kept for targets in all, and whether it was set by hand:
 /// `VICTORY_CARD_ROOM_FOR_TARGETS_MB=<n>` keeps that many in all (0: none),
-/// as the fixed rule did; without it, 3,072 MB at most ([`targets_rule`]).
+/// as the fixed rule did; without it, [`targets_room_default`] at most
+/// ([`targets_rule`]).
 #[cfg(windows)]
 fn targets_most() -> (u64, bool) {
     static MOST: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         match std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(mb) => (mb.min(8192) << 20, true),
-            None => (3072 << 20, false),
+            None => (targets_room_default(output_size()), false),
         }
     })
+}
+
+/// The room kept for render targets when `VICTORY_CARD_ROOM_FOR_TARGETS_MB`
+/// is unset: 3,072 MB was measured at a 3840x2160 output (2.3 GB of targets
+/// at the first world frame, 2.8-3.1 GB two minutes on), and the targets
+/// scale with the output's pixels. At 2560x1440 the session's targets held
+/// 1,887 MB while 3,072 stayed kept: about 1.2 GB of the card the textures
+/// could not have, with 2.1 GB of the budget free and 2,800 texture passes
+/// refused (RTX 5070, Series X). A smaller output keeps its share of the
+/// 3,072, a quarter of it at least.
+#[cfg(windows)]
+fn targets_room_default(output: Option<(u64, u64)>) -> u64 {
+    const AT_4K: u64 = 3072 << 20;
+    match output {
+        Some((w, h)) if w > 0 && h > 0 && w * h < 3840 * 2160 => (AT_4K / (3840 * 2160) * (w * h)).max(AT_4K / 4),
+        _ => AT_4K,
+    }
+}
+
+/// The output size the title was set to (`VICTORY_OUTPUT=<w>x<h>`), if any.
+#[cfg(windows)]
+fn output_size() -> Option<(u64, u64)> {
+    let spec = std::env::var("VICTORY_OUTPUT").ok()?;
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
 /// The most bytes the textures the host writes held at once, since the
@@ -5775,5 +5801,23 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(placed_bytes_from(&junk, first).is_some());
         }
         assert_eq!(PLACED_SIZES.with(|k| k.borrow().len()), known);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod targets_room_tests {
+    use super::targets_room_default;
+
+    #[test]
+    fn the_room_kept_for_targets_follows_the_output() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(targets_room_default(None), 3072 * MB);
+        assert_eq!(targets_room_default(Some((3840, 2160))), 3072 * MB);
+        // 2560x1440 is 4/9 of 4K's pixels.
+        let qhd = targets_room_default(Some((2560, 1440)));
+        assert!((1360 * MB..=1366 * MB).contains(&qhd), "{}", qhd / MB);
+        // Never under a quarter.
+        assert_eq!(targets_room_default(Some((1280, 720))), 768 * MB);
+        assert_eq!(targets_room_default(Some((0, 0))), 3072 * MB);
     }
 }
