@@ -153,6 +153,9 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
+            if spread_on() {
+                recording.scheduled_ns.compare_exchange(0, now_ns(), Relaxed, Relaxed).ok();
+            }
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
         }
@@ -180,6 +183,20 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `VICTORY_LANE_SPREAD`: per submission whose lists were all translated,
+/// since the last frame-rate line (see [`note_submission`]).
+const SUB_N: usize = 0;
+const SPREAD_SUM: usize = 1;
+const SPREAD_MAX: usize = 2;
+const LAG_SUM: usize = 3;
+const LAG_MAX: usize = 4;
+const QUEUE_SUM: usize = 5;
+const CRIT_CALLS: usize = 6;
+const CRIT_BUSY: usize = 7;
+const RATIO_SUM: usize = 8;
+static SPREAD: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The spreads in 0.1 ms bins (the last one takes the rest).
+static SPREAD_BINS: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -194,6 +211,14 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// `VICTORY_LANE_SPREAD`: when it first went to [`READY`], when a thread
+    /// first began it, and when it was closed (nanoseconds from [`now_ns`];
+    /// 0: not yet), and what its chunks took: calls and nanoseconds.
+    scheduled_ns: AtomicU64,
+    began_ns: AtomicU64,
+    closed_ns: AtomicU64,
+    calls: AtomicU64,
+    busy_ns: AtomicU64,
 }
 
 #[derive(Default)]
@@ -217,6 +242,11 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            scheduled_ns: AtomicU64::new(0),
+            began_ns: AtomicU64::new(0),
+            closed_ns: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            busy_ns: AtomicU64::new(0),
         }
     }
 
@@ -251,15 +281,24 @@ impl Recording {
                 }
                 (chunk, inner.back as This)
             };
+            let started = spread_on().then(now_ns);
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            if let Some(started) = started {
+                self.began_ns.compare_exchange(0, started, Relaxed, Relaxed).ok();
+                self.calls.fetch_add(calls, Relaxed);
+                self.busy_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                if spread_on() {
+                    self.closed_ns.store(now_ns(), Relaxed);
+                }
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -366,6 +405,89 @@ pub(crate) fn line(frames: f64) {
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
+    );
+}
+
+/// Nanoseconds since the first call, plus one (0 means not yet).
+fn now_ns() -> u64 {
+    static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    EPOCH.elapsed().as_nanos() as u64 + 1
+}
+
+/// Whether the lists' times are kept (`VICTORY_LANE_SPREAD=1`, off by default).
+fn spread_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switch::on("VICTORY_LANE_SPREAD"));
+    *ON
+}
+
+/// Called when all the lists of a submission are translated (`Job::unfold`):
+/// the spread (the last list closed minus the first), the lag from the last
+/// one to now, the last list's calls, translation time and wait for a thread,
+/// and the largest list's time over the mean of the submission's.
+pub(crate) fn note_submission(recordings: &[Arc<Recording>]) {
+    if !spread_on() {
+        return;
+    }
+    // (scheduled, began, closed, calls, busy) of each list translated.
+    let parts: Vec<[u64; 5]> = recordings
+        .iter()
+        .map(|r| [r.scheduled_ns.load(Relaxed), r.began_ns.load(Relaxed), r.closed_ns.load(Relaxed), r.calls.load(Relaxed), r.busy_ns.load(Relaxed)])
+        .filter(|p| p[1] != 0 && p[2] != 0)
+        .collect();
+    let Some(last) = parts.iter().max_by_key(|p| p[2]).copied() else {
+        return;
+    };
+    let first = parts.iter().map(|p| p[2]).min().unwrap_or(last[2]);
+    let busy_max = parts.iter().map(|p| p[4]).max().unwrap_or(0);
+    let busy_mean = parts.iter().map(|p| p[4]).sum::<u64>() / parts.len() as u64;
+    let ratio = if busy_mean == 0 { 1000 } else { busy_max * 1000 / busy_mean };
+    let spread = last[2] - first;
+    let lag = now_ns().saturating_sub(last[2]);
+    let queue = last[1].saturating_sub(last[0]);
+    SPREAD[SUB_N].fetch_add(1, Relaxed);
+    SPREAD[SPREAD_SUM].fetch_add(spread, Relaxed);
+    SPREAD[SPREAD_MAX].fetch_max(spread, Relaxed);
+    SPREAD[LAG_SUM].fetch_add(lag, Relaxed);
+    SPREAD[LAG_MAX].fetch_max(lag, Relaxed);
+    SPREAD[QUEUE_SUM].fetch_add(queue, Relaxed);
+    SPREAD[CRIT_CALLS].fetch_add(last[3], Relaxed);
+    SPREAD[CRIT_BUSY].fetch_add(last[4], Relaxed);
+    SPREAD[RATIO_SUM].fetch_add(ratio, Relaxed);
+    SPREAD_BINS[((spread / 100_000) as usize).min(SPREAD_BINS.len() - 1)].fetch_add(1, Relaxed);
+}
+
+/// The frame-rate line's part for [`note_submission`] (`VICTORY_LANE_SPREAD`).
+pub(crate) fn spread_line(frames: f64) {
+    if !spread_on() {
+        return;
+    }
+    let s: Vec<u64> = SPREAD.iter().map(|v| v.swap(0, Relaxed)).collect();
+    let bins: Vec<u64> = SPREAD_BINS.iter().map(|v| v.swap(0, Relaxed)).collect();
+    let n = s[SUB_N];
+    if n == 0 {
+        return;
+    }
+    let mean = |i: usize| s[i] as f64 / n as f64;
+    let mut seen: u64 = 0;
+    let median_bin = bins
+        .iter()
+        .position(|&c| {
+            seen += c;
+            seen * 2 >= n
+        })
+        .unwrap_or(0);
+    tracing::info!(
+        "submissions whose lists were all translated (VICTORY_LANE_SPREAD): {:.1} a frame; the last list closed {:.2} ms after the first (median {:.1}, max {:.2}); the Lane went on {:.2} ms after the last (max {:.2}); the last list: {:.0} calls, {:.2} ms translating, {:.2} ms waiting for a thread; its largest list took {:.2} times the mean of its submission",
+        n as f64 / frames,
+        mean(SPREAD_SUM) / 1e6,
+        median_bin as f64 / 10.0,
+        s[SPREAD_MAX] as f64 / 1e6,
+        mean(LAG_SUM) / 1e6,
+        s[LAG_MAX] as f64 / 1e6,
+        mean(CRIT_CALLS),
+        mean(CRIT_BUSY) / 1e6,
+        mean(QUEUE_SUM) / 1e6,
+        mean(RATIO_SUM) / 1000.0
     );
 }
 

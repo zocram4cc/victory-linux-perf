@@ -499,6 +499,7 @@ impl Work for Job {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
+        crate::list::thin::note_submission(&recordings[..]);
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
@@ -960,6 +961,7 @@ pub(super) fn line(frames: f64) {
         ms(IDLE_LISTS),
         ms(IDLE_OTHER)
     );
+    crate::list::thin::spread_line(frames);
 }
 
 #[cfg(test)]
