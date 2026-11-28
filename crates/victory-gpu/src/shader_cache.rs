@@ -169,6 +169,14 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Records (`victory_shader::emit::records`, set by the host before any
+    // translation): only when on, so the key without them is what it was.
+    let records = victory_shader::emit::records();
+    if records != 0 {
+        hash.update(b"records");
+        hash.update(&victory_shader::emit::RECORDS_REVISION.to_le_bytes());
+        hash.update(&records.to_le_bytes());
+    }
     *hash.finalize().as_bytes()
 }
 

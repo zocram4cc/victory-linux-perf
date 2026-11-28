@@ -126,7 +126,9 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_COUNTS_AT, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
-USER_VIEW_HEAP_START, USER_SAMPLER_HEAP_START, };
+USER_VIEW_HEAP_START, USER_SAMPLER_HEAP_START, RECORD_BUFFER, RECORD_SLOTS, RECORD_TAG, RECORD_UNCOVERED, RECORDS_ENTRIES,
+    RECORDS_HEAPS, RECORDS_PAGES, RECORDS_REGION_MOST, RECORDS_REGIONS, RECORDS_RESERVED, RECORDS_REVISION, RECORDS_ROWS,
+    RECORDS_SHAPES, USER_RECORDS, records, set_records, };
 
 /// The stack for threads that make host pipelines from translated shaders.
 /// vkd3d-proton converts DXIL on the calling thread, recursively over its
@@ -406,6 +408,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    // Records: only when on, so the fingerprint without them is what it was.
+    if shader::records() != 0 {
+        out.extend_from_slice(b"records");
+        out.extend_from_slice(&shader::RECORDS_REVISION.to_le_bytes());
+        out.extend_from_slice(&shader::records().to_le_bytes());
+    }
     out
 }
 

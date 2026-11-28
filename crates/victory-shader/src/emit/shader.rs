@@ -120,6 +120,71 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 pub const USER_VIEW_HEAP_START: u32 = 0x108;
 pub const USER_SAMPLER_HEAP_START: u32 = 0x109;
 
+/// Records (coasting's `VICTORY_RECORDS`, ported): a shader finds the views of
+/// its descriptor tables itself, from the title's descriptor records, instead
+/// of the host making the tables. A title view-heap slot holds
+/// `[RECORD_TAG, w1, w2, w3]`: words 1 and 2 name the view (an entry and its
+/// generation, a constant buffer's address and size, a placed view's address
+/// and shape), word 3 is [`RECORD_BUFFER`] | [`RECORD_UNCOVERED`] | the
+/// canonical slot of the view in the host's view heap ([`RECORD_SLOTS`]).
+/// The host keeps, from [`records`] on, the views shaders read the records
+/// and title memory through:
+///
+/// - `records() + h` ([`RECORDS_HEAPS`] of them): a raw view of title view
+///   heap `h`'s records; user word [`USER_RECORDS`] names the bound one;
+/// - `records() +` [`RECORDS_REGIONS`] `+ r` / `+ 32 + r`: a raw read / write
+///   view of region `r` of the title memory the card reads in place;
+/// - `records() +` [`RECORDS_PAGES`]: the regions' page directory, one dword
+///   per 64 KiB of the first 4 GiB: `(r + 1) << 16 | region's first page`
+///   (0: in none);
+/// - `records() +` [`RECORDS_ROWS`]: the rows of entries and shapes, 16 bytes
+///   each, `[offset low, offset high, length, word 3]` ([`RECORDS_ENTRIES`]
+///   rows of entries, then [`RECORDS_SHAPES`] of shapes, the last row of
+///   entries a null one).
+///
+/// `RootType::Other` code of the user word naming the bound title view heap's
+/// records view (`records() + h`).
+pub const USER_RECORDS: u32 = 0x107;
+pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
+pub const RECORD_BUFFER: u32 = 1 << 31;
+pub const RECORD_UNCOVERED: u32 = 1 << 30;
+pub const RECORDS_ENTRIES: u32 = 1 << 20;
+pub const RECORDS_SHAPES: u32 = 1 << 22;
+pub const RECORDS_HEAPS: u32 = 8;
+pub const RECORDS_REGIONS: u32 = RECORDS_HEAPS;
+pub const RECORDS_REGION_MOST: u32 = 32;
+pub const RECORDS_PAGES: u32 = RECORDS_REGIONS + 2 * RECORDS_REGION_MOST;
+pub const RECORDS_ROWS: u32 = RECORDS_PAGES + 1;
+/// Slots the host keeps from [`records`] on.
+pub const RECORDS_RESERVED: u32 = RECORDS_ROWS + 1;
+/// Bumped whenever what records' shaders are translated to changes.
+pub const RECORDS_REVISION: u32 = 1;
+
+/// See [`USER_RECORDS`]: the first of the host's records slots (0: records off).
+static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`records`].
+    pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`USER_RECORDS`].
+pub fn set_records(first: u32) {
+    RECORDS.store(first, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`USER_RECORDS`]: the first of the host's records slots shaders
+/// translated now read through (0: records off).
+pub fn records() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = RECORDS_HERE.get() {
+        return first;
+    }
+    RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil ([`super::lower::early_depth`]).
