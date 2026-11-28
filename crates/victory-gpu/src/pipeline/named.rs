@@ -379,6 +379,7 @@ mod tests {
             ambient: None,
             pre_skinned: false,
             skinning: false,
+            bake_named: false,
             translated: OnceLock::new(),
         };
         let corner = Some((80, 45));

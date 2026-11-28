@@ -153,6 +153,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            || s.bake_named
     })
 }
 
@@ -2056,6 +2057,7 @@ mod tests {
             ambient: None,
             pre_skinned: false,
             skinning: false,
+            bake_named: false,
             translated: OnceLock::from(None),
         });
         let p = Pending::new(vec![untranslatable], None);

@@ -285,7 +285,7 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// ([`BAKE_PIXEL_SHADERS`], [`BAKE_GEOMETRY_SHADERS`]).
 fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
     let h = shader.hash.as_str();
-    BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+    shader.bake_named || BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
 }
 
 /// Whether a draw with the title pipeline `pipeline` bound gets the pass of
@@ -2961,10 +2961,7 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| {
-            let h = s.shader.hash.as_str();
-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
-        }) {
+        if p.stages.iter().any(|s| bake_shader(&s.shader)) {
             return true;
         }
         self.depth == 0

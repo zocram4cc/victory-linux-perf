@@ -75,6 +75,11 @@ pub(crate) struct Shader {
     /// what writes the skinned position buffers.
     #[cfg(windows)]
     pub(crate) skinning: bool,
+    /// Whether its container names a program of the title's decoration
+    /// bake (`BakeDecorations` in it), looked for with
+    /// `VICTORY_BAKE_BY_NAME=1` only ([`bake_named`]).
+    #[cfg(windows)]
+    pub(crate) bake_named: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -133,9 +138,53 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 pre_skinned: crate::sheets::pre_skinned(bytes),
                 #[cfg(windows)]
                 skinning: named::name_in(bytes).is_some_and(|n| n.contains("Skinning")),
+                #[cfg(windows)]
+                bake_named: bake_named(stage, &full.to_hex()[..16], bytes),
             })
         })
         .clone()
+}
+
+/// Whether programs of the title's decoration bake are also known by the
+/// name in their container (`BakeDecorations`), not only by the hashes of
+/// `crate::draw::BAKE_PIXEL_SHADERS` and the table layout of
+/// `crate::draw::bake_tables`: `VICTORY_BAKE_BY_NAME=1`; off unless set
+/// (dakisback2 8e488f7: the title has about 350 such variants).
+#[cfg(windows)]
+pub(crate) fn bake_by_name() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BAKE_BY_NAME"))
+}
+
+/// Whether `bytes` holds the name of a decoration bake program.
+fn bake_name_in(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"BakeDecorations";
+    bytes.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// [`Shader::bake_named`] of a new container, with a line for the first
+/// ones found that the hash list does not name, and then at powers of two.
+#[cfg(windows)]
+fn bake_named(stage: &str, hash: &str, bytes: &[u8]) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if !bake_by_name() || !bake_name_in(bytes) {
+        return false;
+    }
+    static FOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let known = crate::draw::BAKE_PIXEL_SHADERS.contains(&hash);
+    let n = FOUND[0].fetch_add(1, Relaxed) + 1;
+    let new = FOUND[1].fetch_add(u64::from(!known), Relaxed) + u64::from(!known);
+    if !known && (new <= 4 || new.is_power_of_two()) {
+        tracing::info!(stage, hash, named = n, not_by_hash = new, "a decoration bake program known by its name (VICTORY_BAKE_BY_NAME)");
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn bake_programs_are_known_by_name() {
+    assert!(bake_name_in(b"...PS_BakeDecorations_0010_b1e4d949_Wrapped..."));
+    assert!(!bake_name_in(b"...PS_CompositeNoise_97148495_Wrapped..."));
 }
 
 /// A translated shader and the console resources its code reads.
