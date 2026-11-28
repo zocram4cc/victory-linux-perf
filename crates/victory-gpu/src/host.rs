@@ -8675,7 +8675,7 @@ struct Batch {
     fills: Vec<(usize, usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// ranges (from, to) ([`Batch::refresh_ahead`], [`Batch::refresh_front`]).
-    ahead: ByCopy<Vec<(usize, usize)>>,
+    ahead: ByCopy<Front>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -9262,7 +9262,7 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|ranges| ranges.iter().any(|&(from, to)| from <= address && end <= to)) {
+        if self.ahead.get(&key).is_some_and(|ranges| ranges.ranges().iter().any(|&(from, to)| from <= address && end <= to)) {
             return;
         }
         // (`VICTORY_REFRESH_ONCE=1`) Brought up to date by a flush of this
@@ -9482,7 +9482,8 @@ impl Batch {
         self.front = true;
         let mut spans = group_spans(spans);
         for (shadow, ranges) in &spans {
-            self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().extend(ranges.iter().copied());
+            let ahead = self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default();
+            ranges.ranges().iter().for_each(|&r| ahead.push(r));
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -9503,7 +9504,7 @@ impl Batch {
             let all = spans.len();
             spans.retain_mut(|(shadow, ranges)| {
                 ranges.retain(|&(from, to)| !shadow.nothing_new(from, to - from));
-                !ranges.is_empty()
+                !ranges.ranges().is_empty()
             });
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
@@ -9511,8 +9512,8 @@ impl Batch {
         let ahead = spans.len() > 1;
         if ahead {
             let asked = spans.iter().filter(|r| r.0.asked_ahead());
-            let mut ranges = Vec::with_capacity(asked.clone().map(|r| r.1.len()).sum::<usize>());
-            ranges.extend(asked.flat_map(|r| r.1.iter().copied()));
+            let mut ranges = Vec::with_capacity(asked.clone().map(|r| r.1.ranges().len()).sum::<usize>());
+            ranges.extend(asked.flat_map(|r| r.1.ranges().iter().copied()));
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
@@ -9524,7 +9525,7 @@ impl Batch {
         if refresh_big_first() {
             // The longest pieces first: the others fill in around them, and no
             // long one is left for the end while the other threads wait.
-            spans.sort_by_cached_key(|(_, ranges)| std::cmp::Reverse(ranges.iter().map(|&(from, to)| to - from).sum::<usize>()));
+            spans.sort_by_cached_key(|(_, ranges)| std::cmp::Reverse(ranges.ranges().iter().map(|&(from, to)| to - from).sum::<usize>()));
         }
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
@@ -9534,7 +9535,7 @@ impl Batch {
             };
             // A copy's ranges are refreshed by one thread, one after the other.
             let (shadow, ranges) = &spans[i];
-            for &(from, to) in ranges {
+            for &(from, to) in ranges.ranges() {
                 if many && refresh_timed(0, || shadow.nothing_new(from, to - from)) {
                     #[cfg(feature = "diagnostics")]
                     FLUSHES[2].fetch_add(1, Ordering::Relaxed);
@@ -9584,7 +9585,7 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, vec![(*from, *to)]);
+            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, Front::One([(*from, *to)]));
         }
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
@@ -9859,6 +9860,28 @@ impl Front {
         }
     }
 
+    /// Adds `range` after the others, joined with none.
+    fn push(&mut self, range: (usize, usize)) {
+        match self {
+            Front::None => *self = Front::One([range]),
+            Front::One([r]) => *self = Front::Many(vec![*r, range]),
+            Front::Many(ranges) => ranges.push(range),
+        }
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&(usize, usize)) -> bool) {
+        match self {
+            Front::None => {}
+            Front::One(r) => {
+                let mut keep = keep;
+                if !keep(&r[0]) {
+                    *self = Front::None;
+                }
+            }
+            Front::Many(ranges) => ranges.retain(keep),
+        }
+    }
+
     fn ranges(&self) -> &[(usize, usize)] {
         match self {
             Front::None => &[],
@@ -9871,12 +9894,12 @@ impl Front {
 /// The spans of a submission's front ([`flat_spans`] of its copies, each copy's
 /// ranges in a row), grouped by copy again: [`Batch::refresh_spans`] refreshes one
 /// copy's ranges one after the other, on one thread.
-fn group_spans(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> {
-    let mut grouped: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::with_capacity(spans.len());
+fn group_spans(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Front)> {
+    let mut grouped: Vec<(std::sync::Arc<crate::shadow::Shadow>, Front)> = Vec::with_capacity(spans.len());
     for (shadow, from, to) in spans {
         match grouped.last_mut() {
             Some((last, ranges)) if std::sync::Arc::ptr_eq(last, &shadow) => ranges.push((from, to)),
-            _ => grouped.push((shadow, vec![(from, to)])),
+            _ => grouped.push((shadow, Front::One([(from, to)]))),
         }
     }
     grouped
