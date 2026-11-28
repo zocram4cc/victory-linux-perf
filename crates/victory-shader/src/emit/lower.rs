@@ -1316,6 +1316,24 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`safe_readlane`], for its thread only.
+    pub(super) static TEST_SAFE_READLANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `v_readlane_b32` reads 0 from a lane that does not run on hosts
+/// that are not RDNA ([`Lower::readlane`]): `VICTORY_SAFE_READLANE=1`; off
+/// unless set. Part of the translation: the shader cache keys on it.
+pub(super) fn safe_readlane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SAFE_READLANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAFE_READLANE").is_some_and(|v| v != "0"))
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -5269,6 +5287,40 @@ impl<'a> Lower<'a> {
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any)
+    }
+
+    /// `v_readlane_b32`'s read of `x` at `lane`: [`Lower::read_lane`], and
+    /// with `VICTORY_SAFE_READLANE=1` on a host that is not RDNA a lane that
+    /// does not run reads 0 (dakisback2 1b301b5). The console's
+    /// `v_readlane_b32` reads the lane's register whatever EXEC holds;
+    /// D3D12 leaves a read of a lane that does not run undefined, and on
+    /// NVIDIA (SHFL.IDX) it gives what that lane last held, or anything.
+    fn readlane(&mut self, x: V, lane: V) -> V {
+        if host_rdna() != 0 || !safe_readlane() {
+            return self.read_lane(x, lane);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let (zero, one, k31, k32, k64) =
+            (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(64));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let mask = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let lo = self.s.m.extract(c, mask, 0);
+        let hi = self.s.m.extract(c, mask, 1);
+        let lower = self.s.m.cmp(c, pred::IULT, lane, k32);
+        let word = self.s.m.select(c, lower, lo, hi);
+        let shift = self.s.m.bin(c, Bin::And, lane, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, word, shift);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let in_range = self.s.m.cmp(c, pred::IULT, lane, k64);
+        let runs = self.s.m.cmp(c, pred::NE, bit, zero);
+        let active = self.s.m.bin(c, Bin::And, in_range, runs);
+        let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let at = self.s.m.select(c, active, lane, me);
+        let read = self.read_lane(x, at);
+        self.s.m.select(c, active, read, zero)
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -9258,7 +9310,7 @@ impl<'a> Lower<'a> {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
                         let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
-                        let r = self.read_lane(a, here);
+                        let r = self.readlane(a, here);
                         return int(self, r);
                     }
                     if self.local {
@@ -9266,7 +9318,7 @@ impl<'a> Lower<'a> {
                     }
                     if self.exchange.as_ref().is_some_and(|e| e.1) {
                         // a group of 32 or fewer: the lane is in this host wave
-                        let r = self.read_lane(a, lane);
+                        let r = self.readlane(a, lane);
                         return int(self, r);
                     }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
@@ -9289,7 +9341,7 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
-                let r = self.read_lane(a, lane);
+                let r = self.readlane(a, lane);
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -14350,5 +14402,29 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn a_lane_read_is_guarded_on_other_hosts_with_the_switch() {
+        // v_readlane_b32 s4, v0, 5; v_mov_b32 v1, s4; ds_write_b32 v0, v1; s_endpgm
+        let words = [
+            (0xD5u32 << 24) | (0x360u32 << 16) | 4,
+            256 | (133u32 << 9),
+            0x7E02_0204,
+            0xD834_0000,
+            0x0000_0100,
+            S_ENDPGM,
+        ];
+        let lowered = |rdna: u32, safe: bool| {
+            let prev = (super::TEST_RDNA.replace(Some(rdna)), super::TEST_SAFE_READLANE.replace(Some(safe)));
+            let out = lower_wave(&words, vec![], vec![], false).unwrap();
+            super::TEST_RDNA.set(prev.0);
+            super::TEST_SAFE_READLANE.set(prev.1);
+            out
+        };
+        let (guarded, plain, rdna) = (lowered(0, true), lowered(0, false), lowered(1, true));
+        assert!(guarded.wave_ops && plain.wave_ops);
+        assert!(guarded.dxil.len() > plain.dxil.len(), "the ballot guard is there");
+        assert_eq!(plain.dxil, rdna.dxil, "RDNA and the switch off read as before");
     }
 }
