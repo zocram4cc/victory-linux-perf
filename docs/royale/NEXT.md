@@ -86,5 +86,6 @@ Four more helpers, each with the game and Claude Code, work in parallel on branc
 | 2 | `helpers/helper-2-graphics-1c8.md` | 0x1c8: the format, rebuilding, harness, layer path behind `VICTORY_NATIVE_GRAPHICS` |
 | 3 | `helpers/helper-3-culling-chain.md` | the culling family 0x33cb3490 and its pyramid builders; families waiting for their producers |
 | 4 | `helpers/helper-4-verification.md` | soundness review of steps 45-51, tests, small blockers, shortcut 3 |
+| 5 | `helpers/helper-5-visual-artefacts.md` | visual artefacts: intro/water/shadow flicker, black textures, pop-in causes other than culling; layer fixes, translation blockers handed on |
 
 The owner (with Claude Code) reviews, tests (harness, unit and differential tests, in game) and merges into `k7900`.

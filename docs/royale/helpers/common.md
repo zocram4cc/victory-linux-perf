@@ -2,7 +2,7 @@
 
 You are helping an ongoing project: running the Xbox Series build of Grand Theft Auto VI on PC through **VIctory**, a layer that translates the console's GPU work to Direct3D 12. On Linux it runs through vkd3d-proton under Proton.
 
-The project owner works with Claude Code on branch `k7900` of the private repo `datingesp-hash/victory-royale-private`. Four other helpers work in parallel, each on a different area (listed at the end). Stay inside yours.
+The project owner works with Claude Code on branch `k7900` of the private repo `datingesp-hash/victory-royale-private`. Other helpers work in parallel, each on a different area (listed at the end). Stay inside yours.
 
 ## The mission in one paragraph
 
@@ -105,5 +105,6 @@ Keep it short and concrete.
 | helper 2 | 0x1c8: the graphics descriptions' format, rebuilding them into the existing native graphics path, an offline harness | `native.rs` (graphics), `device.rs` 0x1c8, a new example |
 | helper 3 | the culling chain: the occlusion-culling family `0x33cb3490` and the programs that build the depth pyramid it reads (objects appearing and vanishing) | analysis and in-game checks; fixes proposed to the owner of each file |
 | helper 4 | verification: soundness review of recent steps, tests, small blockers | tests, small fixes in `emit/lower.rs` |
+| helper 5 | visual artefacts (intro, water and shadow flicker, black textures, pop-in causes other than culling): triage with captures, fixes in the layer | `crates/victory-gpu` outside the P.4 and port-1 paths; `docs/royale/artefacts/` |
 
 If your work needs a change in someone else's files, say so in your report instead of making it.
