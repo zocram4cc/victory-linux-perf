@@ -33,27 +33,19 @@ use victory_formats::texture::{CopyTable, Dimension, Layout};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Whether the card's detile is there to be used (`VICTORY_GPU_DETILE=1`, or in diagnostics
-/// builds the switch named in `VICTORY_AB`): its rings, its list ahead of each submission.
+/// Whether the card's detile is there to be used (`VICTORY_GPU_DETILE=1`, or the switch named
+/// in `VICTORY_AB`): its rings, its list ahead of each submission.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        #[cfg(feature = "diagnostics")]
-        let ab = crate::ab::bit("VICTORY_GPU_DETILE").is_some();
-        #[cfg(not(feature = "diagnostics"))]
-        let ab = false;
-        ab || std::env::var_os("VICTORY_GPU_DETILE").is_some_and(|v| v == "1")
+        crate::ab::bit("VICTORY_GPU_DETILE").is_some() || std::env::var_os("VICTORY_GPU_DETILE").is_some_and(|v| v == "1")
     })
 }
 
 /// Whether an upload recorded now goes to the card: [`on`], and under `VICTORY_AB` only in
 /// the phases that have the switch on.
 pub(crate) fn now() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_GPU_DETILE") {
-        return on && self::on();
-    }
-    on()
+    on() && crate::ab::pick("VICTORY_GPU_DETILE").unwrap_or(true)
 }
 
 /// Uploads a second read back and compared (`VICTORY_GPU_DETILE_VERIFY`, 0: none).
