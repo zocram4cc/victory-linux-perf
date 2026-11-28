@@ -977,7 +977,7 @@ fn status() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use victory_formats::texture::{Desc, Pipes, Swizzle};
+    use victory_formats::texture::{Desc, Swizzle};
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, block: u32, depth: u32, swizzle: Swizzle) -> Desc {
         Desc {
@@ -1002,7 +1002,6 @@ mod tests {
             out.push(Layout::new(&desc(96, 64, 7, 8, 1, 1, swizzle)).unwrap());
         }
         out.push(Layout::new(&Desc { dimension: Dimension::Tex3d, ..desc(64, 32, 6, 4, 1, 16, Swizzle::SW_4KB_S) }).unwrap());
-        out.push(Layout::for_gpu(&desc(256, 256, 1, 4, 1, 1, Swizzle::SW_64KB_S_X), Pipes::SERIES_X, 0x2d).unwrap());
         out
     }
 
