@@ -182,6 +182,9 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    // Our own QueryPerformanceCounter from the TSC (Wine's is a syscall).
+    #[cfg(windows)]
+    victory_hle::fastclock::install();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
