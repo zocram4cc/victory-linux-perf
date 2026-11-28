@@ -24,6 +24,10 @@ right. A test that compares a translated shader with "the console's expected ans
 this project's model of the console, unless the expected values were taken on hardware.
 When a fix appears in several forks, the atlas names it once, with its origin.
 
+What one fork reports from its own machine, with no run of ours behind it, gets no label
+for the fault: the line says whose report it is and calls the mechanism a suspect or a
+lead. It is called a cause only after a run of ours shows the fault gone.
+
 ## What the title assumes
 
 **The card reads memory when the draw runs, not earlier.** On the console the CPU and the
@@ -84,6 +88,21 @@ agreement showed nothing. Before counting a fork as confirmation, trace where it
 came from (`git log -S` or blame in that fork, or text and comment identical to ours).
 Check tables against primary definitions and cover them with tests.
 
+**What a downstream fork read out of the title is a lead until a run here shows it.**
+dakisback2's fork was ported behind switches that are off unless set, and none of what
+follows has been seen in a run of ours. The decoration bake's programs carry the name
+`BakeDecorations` in their container, in about 350 variants by their count; main knew
+the bake by seven pixel hashes, two geometry hashes and a table layout (`1c3a30f`,
+dakisback2 8e488f7). They also treat three compute passes of the bake as bakes
+(`DecorationBlend`, `DecorationCopy`, `DecorationDilate`); main does not (left out of
+`e78b713`). The geometry the title gives its ray-tracing builder is in formats of its
+own, by their reading of the builder's code: index format 53 is meshlet-compressed, and
+vertex format 16 is positions quantised 24-24-16 with a header 0x20 bytes before the
+buffer (`c811414`, dakisback2 ecc49d5). With those decoded they report 63 of the title's
+64 ray-tracing programs lifted to RayQuery on an RTX 5080, and every bvh64 query after
+their follow-up (`126810e`, dakisback2 72f8316). `VICTORY_HW_RT=1` turns it on; untried
+here. The symptoms below name each of their mechanisms as a suspect, with its switch.
+
 ## Symptoms
 
 `--strict` means `scripts/play-linux.sh --strict`: `--safe` plus every speed-up off that
@@ -101,6 +120,7 @@ Vertices thrown far off for a single frame. **Open.**
 - Card steps' fills read before the title's late writes: `1daf742` (avatarmanz PR #434), *test*. `VICTORY_CARD_STEPS=0` (launcher default 2, code default 0), or `VICTORY_CARD_STEPS_LEARN=0` to drop the late-write check. An A/B over the 600 s intro (runs 20261127-121700 with card steps and the late-write check, 20261127-122838 with card steps off) showed about 8 and 7 spikes by frame review, most of them in the crowd scene at 318-327 s: not the sole cause (*run*).
 - Tables kept across a list cut at a memory wait, pointing at an old bone palette: `84454e1` (LooperSalty/AnyXboxX ad9b80d), behind `VICTORY_CUT_FORGETS_TABLES=1` (off). *run*: spikes still showed with it on, at 523.8 and 524.9 s in the prison-window scene (run 20261127-024858).
 - Series S device only, per a report from Windows on NVIDIA: `VICTORY_CONSOLE=series-x` (`f3049be`). A headless Series X opening ran to its end at a 32.7 GB title peak, against about 23-26 GB on Series S (run 20261127-020738).
+- A suspect: the next frame's submissions running on the card beside the last frame's, behind a present sent ahead (the relay, launcher default `VICTORY_RELAY=2`). dakisback2 899f5f5 settles the frame's flights at the present, and reports one-frame stretched character polygons in 20 and more frames of every three minutes before and none in 1,597 frames watched after, with the GPU's wait down from 33 to 18 ms a frame in a room of theirs. `06297ef`, behind `VICTORY_SETTLE_PRESENT=1` (code default off). Their report on their machine; not judged in a run of ours.
 - Spikes cluster in a crowd scene (a queue outside a club, then dancers) at about 318-327 s of `--bench intro --new-game`; that scene is the test for any fix here. The frame recorder cannot catch them: a capture stands the title still for seconds a frame and its clock runs on (run 20261127-125825).
 
 ### Mosaic, checkerboard or missing skin
@@ -112,6 +132,8 @@ Vertices thrown far off for a single frame. **Open.**
 - Black faces for 30 frames on partly mapped textures: `e3ecd00` (DoubleGhosty c34104617), *run*.
 - Blotched skin and walls from NaNs spreading through passes: `d45675d` (willy build), *run* in that build. `VICTORY_NAN_GUARD=0` turns the guard off (code default on).
 - Boxes of an older picture on body and shirt, a decoration atlas the host copies into: `7a2b82a` (Legendary 65498fd, 54ebfc1), *test*. `VICTORY_ALIAS_HOST_WRITTEN=0`, `VICTORY_UAV_RECHECK=0` (both code default on).
+- A suspect: a bake samples a slot whose record was copied in during the last frames. Records the title copies into its heaps as bytes wait 4 frames for a draw's table before they are made, and until then the slot shows what it showed before (by dakisback2's reading, a normal or mask map where the skin's texture belongs). `e78b713` (dakisback2 13e971e), behind `VICTORY_BAKE_FLUSH=1`, makes the placed textures' records before each bake draw. `9e86a9f` (dakisback2 dd31171), *test*, behind `VICTORY_BAKE_FLIP_DEDUP=1`, keeps one deferred flip per slot among lists not yet sent. Both code default off. Their report on their machine; not judged in a run of ours.
+- A lead: bake draws the hash list does not name. The bake's programs are known by `BakeDecorations` in their container, about 350 variants by dakisback2's count: `1c3a30f` (dakisback2 8e488f7), *test*, behind `VICTORY_BAKE_BY_NAME=1` (code default off). Its log line shows whether any program is found that the hashes and the table layout miss. Not run here.
 
 ### A face or clothing that differs between two runs of the same scene
 
@@ -131,7 +153,9 @@ Plants rainbow-coloured right after they are drawn, fading over about 0.4 s.
 
 - Indirect light is a stand-in (`VICTORY_AMBIENT`, launcher default 1.2). It read the stencil plane as depth after a variant of the resolve (flat floors): `081ef1d` (trustno1 d226814, bda6e59), *test*.
 - Stale estimate after a camera cut, the probes' old memory as hard pale blocks: `103b173`, `VICTORY_AMBIENT_CUT` (code default 2, 0 off). Not judged in a run.
+- A suspect, for bright screen-probe tiles at the floor's edge at 2560x1440 on NVIDIA: indirect dispatches are held to 65,535 groups in X on every card but AMD's, the title's tile lists ask for more (67,440 in a captured frame), and the lowest tiles of the picture are left out. dakisback2 72f8316 reports the lists cut at about 70 % of the screen's height, and the bright tiles gone with the wide dispatches. `cfbf899`, behind `VICTORY_INDIRECT_WIDE_NVIDIA=1` (code default off). That an NVIDIA card runs the wide dispatches is checked on the RTX 5080 (`card_runs_wide_indirect_dispatches`, *definition*); the fault and its going are their report, not judged in a run of ours.
 - Test by unsetting `VICTORY_AMBIENT` to see the title's own path; `--ray-tracing` turns on the title's traced light.
+- The title's rays through the host's own ray tracing: `c811414`, `126810e` (dakisback2 ecc49d5, 72f8316), behind `VICTORY_HW_RT=1` (code default off; `--hw-rt` sets it with `VICTORY_AMBIENT=0`). Their report on an RTX 5080; untried here.
 
 ### Sky reflected in eyes
 
@@ -139,6 +163,12 @@ Eyes glowing blue-white, blue blotches on floors indoors. **Open** (both switche
 
 - Without ray-tracing structures every reflection ray misses and takes the sky's light: `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]` (`e0b22bf`, trustno1 2db59d4), *test*.
 - `VICTORY_AMBIENT_REFLECT` caps the reflection history (`a1e91ed`, `50ceb20`, Neptune_VI's pass); it did not engage in the opening (run 20261127-013149).
+
+### Dust, smoke and particles glowing indoors
+
+Particles and other transparent things a bright bluish white indoors. Reported by dakisback2 on its own machine; not looked for in a run of ours. **Open.**
+
+- A suspect, the same miss as in the eyes above: with the ray-tracing structure builder off, the rays that fill the title's volume of light for transparent things find nothing and take the sky's light. The volume is 32x16x64 by their figures, written by `CS_SpatialFilterAlpha` and `CS_GatherAndShadeAlpha_Fallback` (table places 24 and 56). `2a368a4` (dakisback2 f4524e6), *test*, behind `VICTORY_AMBIENT_ALPHA=<multiple>` (unset by default; theirs is 1.5), holds the volume to a multiple of the light around. It needs the stand-in (`VICTORY_AMBIENT`). Not judged in a run of ours.
 
 ### Z-fighting of overlays
 
@@ -157,6 +187,7 @@ Eyes glowing blue-white, blue blotches on floors indoors. **Open** (both switche
 - A full `VICTORY_TEXTURE_BUDGET_MB` refused new copies instead of letting idle ones go: `a95f4cd` (Belobug PR #512), *test*. `VICTORY_TEXTURE_BUDGET_SWEEP=0`.
 - The sweep let copies go by age, not those whose title memory was gone: `2d3ebd7` (zeex64 502e905), *test*. `VICTORY_SWEEP_GONE_FIRST=0`.
 - Idle staging buffers and read buffers kept for minutes: `73ca0dc` (Ortomanic linux-mix cf3f615), `VICTORY_STAGING_IDLE_MS`, `VICTORY_READ_KEEP_MB`, both unset by default.
+- A lead, untested here: dakisback2 reports that `VK_EXT_descriptor_heap` on NVIDIA's 620.x driver leaks about 10 MB of driver VRAM a second. Their launcher runs `VKD3D_CONFIG=no_descriptor_heap,no_upload_hvv`; ours runs `VKD3D_CONFIG=descriptor_heap`, which a value given in the environment replaces.
 - Mip levels on demand used more memory and the road popped in: `0e3995c`, *run*.
 - The title's own short texture waits: start black for about 5 s, faces pop in soon after; `--texture-waits` gives longer ones (`f15f8bf`, *run*).
 
