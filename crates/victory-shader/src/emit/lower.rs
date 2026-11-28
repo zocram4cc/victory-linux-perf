@@ -1766,6 +1766,25 @@ pub(super) fn host_max_wave() -> u32 {
         .unwrap_or_else(|| HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// `VICTORY_WAVE32_HALVES=1` (off by default): on an RDNA host too (waves of 32 or 64 lanes), a
+/// console wave64 compute program whose cross-lane code stays inside 32-lane halves runs in
+/// waves of 32, as on hosts of 32-lane waves; programs that cross halves keep 64-lane waves.
+pub(super) fn wave32_halves() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE32_HALVES.get() {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_WAVE32_HALVES").is_some_and(|v| v == "1"));
+    *ON && HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wave32_halves`], for its thread only.
+    pub(super) static TEST_WAVE32_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     pub(super) static THREAD_MAX_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -2077,7 +2096,8 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            let narrow_host = host_max_wave() == 32;
+            if wave == 64 && (narrow_host || wave32_halves()) && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2090,7 +2110,7 @@ impl<'a> Lower<'a> {
                     || !x.st.wave_scc.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
-                } else {
+                } else if narrow_host {
                     // (Groups of several console waves too: each console wave is two host
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into

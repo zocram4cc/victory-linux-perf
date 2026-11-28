@@ -132,6 +132,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LANE_SPLIT",
             "VICTORY_SCALAR_SPLITS",
             "VICTORY_WAVE_WIDE_LAST",
+            // Whether halves-safe wave64 compute programs take waves of 32 on RDNA.
+            "VICTORY_WAVE32_HALVES",
             // Whether the ray-tracing node test always misses.
             "VICTORY_RT_MISS",
         ] {

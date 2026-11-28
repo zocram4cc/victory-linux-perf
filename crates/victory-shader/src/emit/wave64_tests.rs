@@ -291,6 +291,47 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     shader
 }
 
+/// The wave size `native` is lowered with on a host of 64-lane waves, with
+/// `VICTORY_WAVE32_HALVES` as `halves`.
+fn wave_on_64_lanes(native: &NativeProgram, halves: bool) -> Option<u32> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let (was_wave, was_halves) = (lower::TEST_HOST_WAVE.replace(Some(64)), lower::TEST_WAVE32_HALVES.replace(Some(halves)));
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_HOST_WAVE.set(was_wave);
+    lower::TEST_WAVE32_HALVES.set(was_halves);
+    lowered.expect("lower").wave_size
+}
+
+/// On RDNA with `VICTORY_WAVE32_HALVES=1`, a wave64 program whose lane exchanges stay in
+/// 32-lane halves (DPP rows) takes waves of 32; one that reads a lane of the other half
+/// (`v_readlane`) keeps 64.
+#[test]
+fn wave32_halves_takes_only_programs_that_stay_in_their_halves() {
+    let halves = native(&[
+        0x7E02_02FA,
+        0xFF09_4000, // v_mov_b32 v1, v0 row_mirror bound_ctrl:1
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+    ]);
+    assert_eq!(wave_on_64_lanes(&halves, false), Some(64));
+    assert_eq!(wave_on_64_lanes(&halves, true), Some(32));
+    let crossing = program(0xBF88_0000); // s_cbranch_execz
+    assert_eq!(wave_on_64_lanes(&crossing, true), Some(64));
+}
+
 /// Dword 0 of the UAV after `shader` ran with root constants `constants`; none without a
 /// device that takes it.
 fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
