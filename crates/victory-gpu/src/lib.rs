@@ -28,6 +28,11 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+/// mimalloc as the global allocator (`mimalloc` feature, from Op-lite/OP-lite e5e7120e) where
+/// the counting allocator in `copystat` (diagnostics builds on Windows) is not built.
+#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
