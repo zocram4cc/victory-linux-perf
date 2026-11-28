@@ -109,6 +109,9 @@ const APU_BASE: u32 = 0x0001_0000;
 impl Heap {
     /// First fit in the free ranges.
     fn take(&mut self, size: u32, align: u32) -> Option<u32> {
+        if size == 0 || align == 0 {
+            return None;
+        }
         if self.free.is_empty() && !self.created {
             self.free.insert(APU_BASE, u32::MAX);
         }
@@ -128,6 +131,9 @@ impl Heap {
     }
 
     fn give_back(&mut self, mut start: u32, mut end: u32) {
+        if start >= end {
+            return;
+        }
         if let Some((&before, &before_end)) = self.free.range(..start).next_back()
             && before_end == start
         {
@@ -144,17 +150,25 @@ impl Heap {
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    let apu_size = u32::try_from(layout.size()).ok()?;
+    let apu_align = u32::try_from(layout.align()).ok()?;
+    // Allocated and zeroed before `HEAP` is taken, so that a large audio
+    // buffer (its pages faulted in by the zeroing) does not stall the audio
+    // threads' lookups of device addresses meanwhile. If the device address
+    // space has no room, the allocation is let go again at the end.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
     let alloc = Arc::new(Allocation { ptr, layout });
-    heap.blocks.insert(ptr as usize, Block { size, apu, alloc });
-    heap.by_apu.insert(apu, ptr as usize);
+    let apu = {
+        let mut heap = lock(&HEAP);
+        let apu = heap.take(apu_size, apu_align)?;
+        heap.blocks.insert(ptr as usize, Block { size, apu, alloc });
+        heap.by_apu.insert(apu, ptr as usize);
+        apu
+    };
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -1000,6 +1014,26 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_ranges_refuse_empty_asks_and_merge_what_is_given_back() {
+        let mut heap = Heap {
+            blocks: BTreeMap::new(),
+            by_apu: BTreeMap::new(),
+            free: BTreeMap::new(),
+            created: false,
+        };
+        assert_eq!(heap.take(0, 16), None);
+        assert_eq!(heap.take(16, 0), None);
+        let a = heap.take(0x100, 16).unwrap();
+        let b = heap.take(0x100, 16).unwrap();
+        assert_eq!(b, a + 0x100);
+        // An empty range is ignored; the two given back join the rest.
+        heap.give_back(a, a);
+        heap.give_back(b, b + 0x100);
+        heap.give_back(a, a + 0x100);
+        assert_eq!(heap.free.iter().collect::<Vec<_>>(), [(&a, &u32::MAX)]);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
