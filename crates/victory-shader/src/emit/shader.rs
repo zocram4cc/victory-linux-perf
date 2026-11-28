@@ -333,6 +333,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Address views made for raw records' accesses (`Lower::record_handle`): counted for the tests.
+    pub address_views: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -389,6 +391,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            address_views: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -645,6 +648,8 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Records' shortcuts become branches before the clean-up reads the blocks.
+        self.m.finish_shortcuts();
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

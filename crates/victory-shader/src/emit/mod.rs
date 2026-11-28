@@ -95,6 +95,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
+#[cfg(test)]
+mod records_tests;
 mod sampler;
 mod shader;
 mod threading;
@@ -413,6 +415,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
         out.extend_from_slice(b"records");
         out.extend_from_slice(&shader::RECORDS_REVISION.to_le_bytes());
         out.extend_from_slice(&shader::records().to_le_bytes());
+        // The lowering's records switches (`lower.rs`), read only with records on.
+        out.push(lower::rec_hoist() as u8);
+        out.push(lower::rec_bounds() as u8);
+        out.push(lower::fast_cbv() as u8);
     }
     out
 }

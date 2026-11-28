@@ -226,6 +226,8 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    /// Shortcuts made by [`Module::shortcut`]: (block, start, end, condition).
+    shortcuts: Vec<(usize, usize, usize, V)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -393,6 +395,56 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    /// The instructions in `block` so far.
+    pub fn cursor(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// A select per value, `cond` picking `yes` or `no`. The instructions from
+    /// `start` on in `block` compute `no` and are needed only when `cond` is
+    /// false: [`Module::finish_shortcuts`] moves them off the fast path. `yes`
+    /// must be computed before `start`.
+    pub fn shortcut(&mut self, block: usize, start: usize, cond: V, yes: [V; 4], no: [V; 4]) -> [V; 4] {
+        self.shortcuts.push((block, start, self.cursor(block), cond));
+        [0, 1, 2, 3].map(|n| self.select(block, cond, yes[n], no[n]))
+    }
+
+    /// Turns each shortcut into a branch, last one first: a later shortcut's
+    /// indices lie after an earlier one's, so splitting them off leaves the
+    /// earlier ones' in place. The head tests `cond` and keeps the `yes`
+    /// values; the slow block computes the `no` values; the join takes each
+    /// by a phi of the two.
+    pub fn finish_shortcuts(&mut self) {
+        for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
+            let (slow, join) = (self.new_block(), self.new_block());
+            let old = self.blocks[head].term;
+            for &succ in successors(old).iter() {
+                for &id in &self.blocks[succ].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                        for (_, pred) in incoming.iter_mut() {
+                            if *pred == head {
+                                *pred = join;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rest = self.blocks[head].body.split_off(end);
+            self.blocks[join].body = rest.split_off(4);
+            for &id in &rest {
+                let Op::Select(_, fast, cold) = self.insts[id as usize].op else {
+                    unreachable!()
+                };
+                self.insts[id as usize].op = Op::Phi(vec![(fast, head), (cold, slow)]);
+            }
+            self.blocks[join].phis = rest;
+            self.blocks[join].term = old;
+            self.blocks[slow].body = self.blocks[head].body.split_off(start);
+            self.blocks[slow].term = Some(Term::Br(join));
+            self.blocks[head].term = Some(Term::CondBr(cond, join, slow));
+        }
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -1206,6 +1258,55 @@ impl Writer {
     }
 }
 
+/// What a test reads of an operand ([`Module::emitted`]).
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Arg {
+    /// An integer constant, as the value it has (see [`Module::i32`]).
+    Const(i64),
+    /// The instruction at this index in [`Module::emitted`].
+    Inst(usize),
+    /// A global, a function, or a constant that is not an integer.
+    Other,
+}
+
+#[cfg(test)]
+impl Module {
+    /// Every instruction in order, by its index: the name of its operation and
+    /// its operands. Read before the clean-up, so what a lowering emits is there
+    /// whether or not the clean-up would keep it.
+    pub(crate) fn emitted(&self) -> Vec<(String, Vec<Arg>)> {
+        let arg = |v: V| match v {
+            V::Inst(i) => Arg::Inst(i as usize),
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Arg::Const(x),
+                Const::Float(_) | Const::Undef | Const::Aggregate(_) => Arg::Other,
+            },
+            V::Global(_) | V::Func(_) => Arg::Other,
+        };
+        self.insts
+            .iter()
+            .map(|inst| match &inst.op {
+                Op::Bin(op, a, b) => (format!("{op:?}"), vec![arg(*a), arg(*b)]),
+                Op::Cmp(p, a, b) => (format!("cmp{p}"), vec![arg(*a), arg(*b)]),
+                Op::Select(c, t, f) => ("select".to_string(), vec![arg(*c), arg(*t), arg(*f)]),
+                Op::Call(f, args) => (
+                    format!("call {}", self.funcs[*f as usize].name),
+                    args.iter().map(|&a| arg(a)).collect(),
+                ),
+                Op::Cast(..)
+                | Op::Extract(..)
+                | Op::Phi(..)
+                | Op::Gep(..)
+                | Op::Load(..)
+                | Op::Store(..)
+                | Op::AtomicRmw(..)
+                | Op::CmpXchg(..) => ("other".to_string(), Vec::new()),
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1559,5 +1660,45 @@ mod tests {
                 fnv(&bytes)
             );
         }
+    }
+
+    /// A shortcut computes its cold values only on the path the fast ones do
+    /// not take: the work from its start on moves to a block of its own that
+    /// the fast path skips, and the selects become the join's phis.
+    #[test]
+    fn a_shortcut_moves_its_cold_work_off_the_fast_path() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (head, tail) = (m.new_block(), m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        let cond = m.cmp(head, pred::EQ, one, one);
+        let start = m.cursor(head);
+        let cold = m.bin(head, Bin::Add, one, two);
+        let picked = m.shortcut(head, start, cond, [one; 4], [cold; 4]);
+        m.terminate(head, Term::Br(tail));
+        m.terminate(tail, Term::Ret);
+        m.finish_shortcuts();
+        let (slow, join) = (m.blocks.len() - 2, m.blocks.len() - 1);
+        assert!(matches!(m.blocks[head].term, Some(Term::CondBr(c, t, f)) if c == cond && t == join && f == slow));
+        assert!(matches!(m.blocks[slow].term, Some(Term::Br(t)) if t == join));
+        assert!(matches!(m.blocks[join].term, Some(Term::Br(t)) if t == tail));
+        let V::Inst(cold_at) = cold else {
+            panic!()
+        };
+        assert_eq!(m.blocks[slow].body, vec![cold_at]);
+        assert!(!m.blocks[head].body.contains(&cold_at));
+        for (n, v) in picked.iter().enumerate() {
+            let V::Inst(p) = *v else {
+                panic!()
+            };
+            assert!(m.blocks[join].phis.contains(&p), "value {n}");
+            let Op::Phi(incoming) = m.insts[p as usize].op.clone() else {
+                panic!("value {n} is not a phi")
+            };
+            assert_eq!(incoming, vec![(one, head), (cold, slow)], "value {n}");
+        }
+        assert!(!m.write().is_empty());
     }
 }

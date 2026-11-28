@@ -69,9 +69,15 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Address views made for raw accesses through a record (`Lower::record_handle`).
+    #[cfg(test)]
+    pub address_views: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// The module's instructions before the clean-up ([`super::bitcode::Module::emitted`]).
+    #[cfg(test)]
+    pub emitted: Vec<(String, Vec<super::bitcode::Arg>)>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -313,6 +319,17 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Records: the address views' bounds, by handle: the base byte offset in the
+    /// region's view and the length ([`Lower::raw_record`]).
+    based: HashMap<V, (V, Option<V>)>,
+    /// The records view of the bound title view heap, made in the entry block.
+    records_view: Option<V>,
+    /// The row table's view, made in the entry block.
+    records_table: Option<V>,
+    /// The records each block read, by locator ([`Lower::record_load`]).
+    record_loads: HashMap<(usize, V), [V; 4]>,
+    /// The rows each block read, by locator ([`Lower::record_range`]).
+    record_ranges: HashMap<(usize, V), [V; 4]>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1659,6 +1676,47 @@ pub(super) fn slot_counts() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_COUNTS").is_none_or(|v| v != "0"))
 }
 
+/// Records (`VICTORY_REC_HOIST`, on unless `0`): the view of a fixed record is
+/// made once, in the entry block, where every block can use it
+/// ([`Lower::fixed_locator`]). Part of the translation: the shader cache keys
+/// on it when records are on.
+pub(super) fn rec_hoist() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_REC_HOIST").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// Records (`VICTORY_REC_BOUNDS`, on unless `0`): an access through a record's
+/// address stays inside the record's bytes ([`Lower::at`]). Part of the
+/// translation: the shader cache keys on it when records are on.
+pub(super) fn rec_bounds() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_REC_BOUNDS").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// Records (`VICTORY_FAST_INLINE_CBV=1`, off unless set): a constant buffer read
+/// in the entry block takes an inline record's range without walking the row
+/// table ([`Lower::fast_cbv_range`]). Part of the translation when records are on.
+pub(super) fn fast_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_CBV.get() {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_FAST_INLINE_CBV").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`fast_cbv`], for its thread only.
+    pub(super) static TEST_FAST_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a compute program that stores to UAVs and synchronises its group
 /// with `s_barrier` reads 16-bit integer typed buffer views (`_d16` loads of
 /// 1, 2 or 4 channels, the view's kind from the host's table by heap slot)
@@ -2322,6 +2380,11 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            based: HashMap::new(),
+            records_view: None,
+            records_table: None,
+            record_loads: HashMap::new(),
+            record_ranges: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -3105,6 +3168,8 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let emitted = self.s.m.emitted();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3115,7 +3180,11 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
+            address_views: self.s.address_views,
+            #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            emitted,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3741,6 +3810,11 @@ impl<'a> Lower<'a> {
         if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
             return None;
         }
+        if super::shader::records() != 0 && !self.scalar.values().any(|a| a.param == crate::resource::MEMORY) {
+            let slot = self.heap_index(site, 0, false).ok()?;
+            let [lo, hi, ..] = self.record_range(slot);
+            return Some((lo, hi));
+        }
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
@@ -3774,6 +3848,10 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(site, 0, false)?;
+        if super::shader::records() != 0 {
+            let [lo, hi, ..] = self.record_range(slot);
+            return Ok(Some((lo, hi)));
+        }
         // Inside the table whatever the index: a root view has no bounds.
         let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
@@ -7044,6 +7122,7 @@ impl<'a> Lower<'a> {
             let n = (count - first).min(4);
             let off = self.s.m.i32(4 * first);
             let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let a = self.at(h, a, 4 * n);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -7134,8 +7213,8 @@ impl<'a> Lower<'a> {
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
         let picked = match kind {
-            None => self.slot_stride(src)?,
-            Some(_) => None,
+            None if super::shader::records() == 0 => self.slot_stride(src)?,
+            _ => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
@@ -7224,6 +7303,7 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
+                let a = self.at(h, a, 4);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -7507,8 +7587,11 @@ impl<'a> Lower<'a> {
                     && format.is_none()
                     && stride >= 4
                     && stride.is_multiple_of(4)
+                    && super::shader::records() == 0
                 {
-                    // Nothing reads the count: the query is cleaned up.
+                    // Nothing reads the count: the query is cleaned up. With records the
+                    // view is raw, as its accesses are: its count is the record's length
+                    // over the stride (`record_handle`).
                     (12 | u, stride)
                 } else {
                     // Structured ones too: the host's views of them are raw
@@ -7543,7 +7626,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let d = if table_count.is_none() {
+        let (d, based) = if table_count.is_none() {
             let h = self.handle(site, &src, false, props)?;
             let c = self.cur;
             let i32t = self.s.t.i32;
@@ -7553,15 +7636,21 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.undef(i32t)
             };
-            Some(
-                self.s
-                    .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]),
-            )
+            let based = self.based.get(&h).copied();
+            let op = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            (Some(op), based)
         } else {
-            None
+            (None, None)
         };
         let c = self.cur;
         let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("a size query"), k);
+        // The size a buffer's count is taken from: the record's length where the
+        // view is an address view (records), else the view's own size.
+        let size = |l: &mut Self| match based {
+            Some((_, Some(len))) => len,
+            Some((_, None)) => l.s.m.i32(u32::MAX),
+            None => field(l, 0),
+        };
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
@@ -7609,7 +7698,7 @@ impl<'a> Lower<'a> {
                     // The console's own count already.
                     n
                 } else if props.0 & 0xFF == 11 && stride > 1 {
-                    let n = field(self, 0);
+                    let n = size(self);
                     let k = self.s.m.i32(stride);
                     self.s.m.bin(c, Bin::UDiv, n, k)
                 } else if props.0 & 0xFF == 11
@@ -7617,12 +7706,12 @@ impl<'a> Lower<'a> {
                     && let Some(stride) = self.slot_stride(&src)?
                 {
                     // Picked from the heap: the host's table has the stride.
-                    let n = field(self, 0);
+                    let n = size(self);
                     let (i32t, one) = (self.s.t.i32, self.s.m.i32(1));
                     let k = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[stride, one]);
                     self.s.m.bin(c, Bin::UDiv, n, k)
                 } else {
-                    field(self, 0)
+                    size(self)
                 };
                 let mut words = vec![(2, n)];
                 // Its address too, where the code computes with it and the
@@ -7791,7 +7880,8 @@ impl<'a> Lower<'a> {
     /// Anything else (a descriptor built otherwise, or chosen between kinds of
     /// parameter) stays a constant buffer.
     fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
-        if !super::shader::constants_raw() {
+        let records = super::shader::records() != 0;
+        if !records && !super::shader::constants_raw() {
             return Ok(None);
         }
         if let Source::Built { address, .. } = src {
@@ -7807,7 +7897,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
+        if !records && super::shader::raw_views() == 0 {
             return Ok(None);
         }
         let x = self.x;
@@ -7903,6 +7993,7 @@ impl<'a> Lower<'a> {
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
+            let at = l.at(h, at, 4 * n);
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(
                 c,
@@ -8371,18 +8462,30 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                let entry = self.s.entry;
+                if super::shader::records() != 0
+                    && !sampler
+                    && let Some(&h) = self.handles.get(&(entry, *load, *first, sampler, props))
+                {
+                    return Ok(h);
+                }
+                if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
+                    let here = std::mem::replace(&mut self.cur, entry);
+                    let h = self.view_handle(src, locator, sampler, false, props);
+                    self.cur = here;
+                    let h = h?;
+                    self.handles.insert((entry, *load, *first, sampler, props), h);
+                    return Ok(h);
+                }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.view_handle(src, index, sampler, per_lane, props)?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -8429,8 +8532,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                self.view_handle(src, phi, sampler, false, props)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8448,18 +8550,365 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                self.view_handle(src, index, sampler, false, props)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                self.view_handle(src, index, sampler, true, props)
             }
         }
+    }
+
+    /// The locator of the record `load` reads at `first` when that is fixed (a
+    /// table's constant offset and a plain load): its view is made once, in the
+    /// entry block, where every block can use it. None otherwise, and with
+    /// `VICTORY_REC_HOIST=0`.
+    fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool) -> Option<V> {
+        if super::shader::records() == 0
+            || sampler
+            || !rec_hoist()
+            || self.x.res.waterfall.loads.contains(&load)
+        {
+            return None;
+        }
+        let a = self.scalar.get(&load).copied().filter(|a| a.dynamic.is_none())?;
+        if self.x.native.layout.get(a.param)?.root != RootType::Table {
+            return None;
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        if !matches!(&li.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. }) {
+            return None;
+        }
+        let Val::I32(base) = self.user(a.param, 0) else {
+            return None;
+        };
+        let entry = self.s.entry;
+        let k = self.s.m.i32(a.offset.wrapping_add(4 * u32::from(first)));
+        let at = self.s.m.bin(entry, Bin::Add, base, k);
+        let whole = self.s.m.i32(!31);
+        Some(self.s.m.bin(entry, Bin::And, at, whole))
+    }
+
+    /// The handle of descriptor `src` at `index` with records on: the record's
+    /// view ([`Self::record_handle`]), or for a constant buffer read in the entry
+    /// block the inline record's range ([`Self::fast_cbv_range`]). Otherwise the
+    /// host's view at `index`, as before.
+    fn view_handle(
+        &mut self,
+        src: &Source,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
+        if super::shader::records() != 0 && !sampler {
+            if props.0 == 11
+                && self.cur == self.s.entry
+                && fast_cbv()
+                && self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv)
+            {
+                let [lo, hi, len, _] = self.fast_cbv_range(index);
+                return Ok(self.raw_record(index, [lo, hi, len], nonuniform, 0));
+            }
+            return self.record_handle(index, nonuniform, props);
+        }
+        let (index, bounded) = self.raw_twin(src, index, sampler, props);
+        Ok(self.s.heap_handle_at(self.cur, index, sampler, nonuniform, props, bounded))
+    }
+
+    /// The records view: the bound title view heap's (the host's `USER_RECORDS`
+    /// word, a slot of the canonical heap), read in the entry block.
+    fn records_handle(&mut self) -> V {
+        if let Some(h) = self.records_view {
+            return h;
+        }
+        let entry = self.s.entry;
+        let slot = self.host_word(RootType::Other(super::shader::USER_RECORDS), 0, 0);
+        let h = self.s.heap_handle_at(entry, slot, false, false, (11, 0), true);
+        self.records_view = Some(h);
+        h
+    }
+
+    /// The four dwords at byte `at` of the raw view `h`.
+    fn raw_words(&mut self, h: V, at: V) -> [V; 4] {
+        let c = self.cur;
+        let (u, al, mask) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4), self.s.m.i8(15));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        [0, 1, 2, 3].map(|n| {
+            let x = self.s.m.extract(c, r, n);
+            self.as_int(x)
+        })
+    }
+
+    /// The record at `locator` (a byte offset in the bound title view heap), its
+    /// four dwords; once per block.
+    fn record_load(&mut self, locator: V) -> [V; 4] {
+        let key = (self.cur, locator);
+        if let Some(&words) = self.record_loads.get(&key) {
+            return words;
+        }
+        let h = self.records_handle();
+        let words = self.raw_words(h, locator);
+        self.record_loads.insert(key, words);
+        words
+    }
+
+    /// The row table's view, made in the entry block.
+    fn records_table_handle(&mut self) -> V {
+        match self.records_table {
+            Some(h) => h,
+            None => {
+                let entry = self.s.entry;
+                let slot = self.s.m.i32(super::shader::records() + super::shader::RECORDS_ROWS);
+                let h = self.s.heap_handle_at(entry, slot, false, false, (11, 0), true);
+                self.records_table = Some(h);
+                h
+            }
+        }
+    }
+
+    /// The range `[lo, hi, len, word]` of a constant buffer read in the entry
+    /// block: an inline record's (kind 1) is read off the record itself, with no
+    /// row walk, and any other record's comes from its row ([`Self::record_range`])
+    /// through a select that skips the walk where the record is inline.
+    fn fast_cbv_range(&mut self, locator: V) -> [V; 4] {
+        let c = self.cur;
+        let key = (c, locator);
+        if let Some(&range) = self.record_ranges.get(&key) {
+            return range;
+        }
+        let [tag, first, second, _] = self.record_load(locator);
+        self.records_table_handle();
+        let [zero, one, k8, k15, k30, low14, low15, small, valid_tag] = [
+            0,
+            1,
+            8,
+            15,
+            30,
+            0x3fff,
+            0x7fff,
+            0x4000,
+            super::shader::RECORD_TAG,
+        ]
+        .map(|v| self.s.m.i32(v));
+        let kind = self.s.m.bin(c, Bin::LShr, second, k30);
+        let inline = self.s.m.cmp(c, pred::EQ, kind, one);
+        let hi = self.s.m.bin(c, Bin::And, second, low15);
+        let code = self.s.m.bin(c, Bin::LShr, second, k15);
+        let code = self.s.m.bin(c, Bin::And, code, low15);
+        let plain = self.s.m.cmp(c, pred::IULT, code, small);
+        let units = self.s.m.bin(c, Bin::And, code, low14);
+        let bytes = self.s.m.bin(c, Bin::Shl, units, k8);
+        let len = self.s.m.select(c, plain, code, bytes);
+        let valid = self.s.m.cmp(c, pred::EQ, tag, valid_tag);
+        let len = self.s.m.select(c, valid, len, zero);
+        let at = self.s.m.cursor(c);
+        let other = self.record_range(locator);
+        let out = self.s.m.shortcut(c, at, inline, [first, hi, len, zero], other);
+        self.record_ranges.insert(key, out);
+        out
+    }
+
+    /// The row of the record at `locator`, `[lo, hi, len, word]`: the title
+    /// address and the length of the view it names (0 for an invalid record),
+    /// and the row's word, the view's slot word ([`Self::slot_word`]). The row is
+    /// the entry's (kind 0), the placed view's shape's (kind 2, after the entries'
+    /// rows) or the null row (kind 1 reads its address and size inline).
+    fn record_range(&mut self, locator: V) -> [V; 4] {
+        use super::shader::{RECORDS_ENTRIES, RECORD_TAG};
+        let key = (self.cur, locator);
+        if let Some(&range) = self.record_ranges.get(&key) {
+            return range;
+        }
+        let [tag, first, second, _] = self.record_load(locator);
+        let table = self.records_table_handle();
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k30, k8, k15, k4, zero) = (k(self, 30), k(self, 8), k(self, 15), k(self, 4), k(self, 0));
+        let kind = self.s.m.bin(c, Bin::LShr, second, k30);
+        let (one, two) = (k(self, 1), k(self, 2));
+        let constant = self.s.m.cmp(c, pred::EQ, kind, one);
+        let placed = self.s.m.cmp(c, pred::EQ, kind, two);
+        let entry = self.s.m.cmp(c, pred::EQ, kind, zero);
+        let shapes = k(self, 0x3F_FFFF);
+        let shape = self.s.m.bin(c, Bin::LShr, second, k8);
+        let shape = self.s.m.bin(c, Bin::And, shape, shapes);
+        let entries = k(self, RECORDS_ENTRIES);
+        let shape = self.s.m.bin(c, Bin::Add, shape, entries);
+        let last = k(self, RECORDS_ENTRIES - 2);
+        let named = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[first, last]);
+        self.s.m.tag(named, Tag::Clamp);
+        let none = k(self, RECORDS_ENTRIES - 1);
+        let row = self.s.m.select(c, entry, named, none);
+        let row = self.s.m.select(c, placed, shape, row);
+        let at = self.s.m.bin(c, Bin::Shl, row, k4);
+        let [off_lo, off_hi, table_len, word] = self.raw_words(table, at);
+        let at_lo = self.s.m.select(c, entry, zero, first);
+        let (low15, low8) = (k(self, 0x7FFF), k(self, 0xFF));
+        let constant_hi = self.s.m.bin(c, Bin::And, second, low15);
+        let placed_hi = self.s.m.bin(c, Bin::And, second, low8);
+        let at_hi = self.s.m.select(c, placed, placed_hi, zero);
+        let at_hi = self.s.m.select(c, constant, constant_hi, at_hi);
+        let lo = self.s.m.bin(c, Bin::Add, at_lo, off_lo);
+        let wrapped = self.s.m.cmp(c, pred::IULT, lo, at_lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+        let hi = self.s.m.bin(c, Bin::Add, at_hi, off_hi);
+        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+        let code = self.s.m.bin(c, Bin::LShr, second, k15);
+        let code = self.s.m.bin(c, Bin::And, code, low15);
+        let (small, low14) = (k(self, 0x4000), k(self, 0x3FFF));
+        let plain = self.s.m.cmp(c, pred::IULT, code, small);
+        let units = self.s.m.bin(c, Bin::And, code, low14);
+        let wide = self.s.m.bin(c, Bin::Shl, units, k8);
+        let constant_len = self.s.m.select(c, plain, code, wide);
+        let len = self.s.m.select(c, constant, constant_len, table_len);
+        let expected = k(self, RECORD_TAG);
+        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+        let len = self.s.m.select(c, valid, len, zero);
+        let range = [lo, hi, len, word];
+        self.record_ranges.insert(key, range);
+        range
+    }
+
+    /// The handle of the record at `locator` for an access of `props`:
+    /// - a raw access (kind 11) reads the record's bytes ([`Self::raw_record`]);
+    /// - a structured access (kind 12) is refused: `buffer` folds an indexed
+    ///   structured access into its byte offset before it makes a handle, and a
+    ///   descriptor's count is read raw (`descriptor_data`), so none is made here;
+    /// - a constant buffer read as one (kind 13) is refused: constant buffers are
+    ///   read raw ([`super::shader::constants_raw`]);
+    /// - any other access (a texture, a typed buffer) reads the canonical slot the
+    ///   record names (slot 0, the null view, for an invalid record).
+    fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
+        match props.0 & 0xFF {
+            11 => {
+                let [lo, hi, len, _] = self.record_range(locator);
+                Ok(self.raw_record(locator, [lo, hi, len], nonuniform, props.0 & 0xF000))
+            }
+            12 => Err("a structured view read by index (with records, as raw bytes)"),
+            13 => Err("a constant buffer view read as one"),
+            _ => {
+                let c = self.cur;
+                let [tag, _, _, named] = self.record_load(locator);
+                let (slots, expected, zero) = (
+                    self.s.m.i32(super::shader::RECORD_SLOTS),
+                    self.s.m.i32(super::shader::RECORD_TAG),
+                    self.s.m.i32(0),
+                );
+                let slot = self.s.m.bin(c, Bin::And, named, slots);
+                let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+                let slot = self.s.m.select(c, valid, slot, zero);
+                Ok(self.s.heap_handle_at(c, slot, false, nonuniform, props, false))
+            }
+        }
+    }
+
+    /// The region view of the title memory at the address `hi`:`lo` of a
+    /// record: the heap slot of the region's read view (the write view with
+    /// `access` 0x1000), the byte offset of the address in the region, and
+    /// whether a region holds the address. Where none does: slot 0 (the null
+    /// view) at offset 0. The page directory (`RECORDS_PAGES`) has one dword per
+    /// 64 KiB of the first 4 GiB: `(region + 1) << 16 | the region's first page`,
+    /// 0 for no region.
+    fn region_of(&mut self, lo: V, hi: V, access: u32) -> (V, V, V) {
+        use super::shader::{RECORDS_PAGES, RECORDS_REGIONS, RECORDS_REGION_MOST};
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let no = self.s.m.bool(false);
+        let k16 = self.s.m.i32(16);
+        let page = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let two = self.s.m.i32(2);
+        let dir_at = self.s.m.bin(c, Bin::Shl, page, two);
+        let dir = self.s.m.i32(super::shader::records() + RECORDS_PAGES);
+        let dir = self.s.heap_handle_at(c, dir, false, false, (11, 0), true);
+        let entry = self.raw_dwords(dir, dir_at, 1)[0];
+        // The entry: (region + 1) << 16 | the region's first page. Its high half is 0
+        // for no region, whatever its low half holds.
+        let top = self.s.m.bin(c, Bin::LShr, entry, k16);
+        let listed = self.s.m.cmp(c, pred::NE, top, zero);
+        let whole = self.s.m.cmp(c, pred::EQ, hi, zero);
+        let found = self.s.m.select(c, whole, listed, no);
+        let region = self.s.m.bin(c, Bin::Sub, top, one);
+        let most = self.s.m.i32(RECORDS_REGION_MOST - 1);
+        let region = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[region, most]);
+        self.s.m.tag(region, Tag::Clamp);
+        let written = if access & 0x1000 != 0 { RECORDS_REGION_MOST } else { 0 };
+        let first = self.s.m.i32(super::shader::records() + RECORDS_REGIONS + written);
+        let slot = self.s.m.bin(c, Bin::Add, region, first);
+        let slot = self.s.m.select(c, found, slot, zero);
+        let mask = self.s.m.i32(0xFFFF);
+        let base_page = self.s.m.bin(c, Bin::And, entry, mask);
+        let base_at = self.s.m.bin(c, Bin::Shl, base_page, k16);
+        let base = self.s.m.bin(c, Bin::Sub, lo, base_at);
+        let base = self.s.m.select(c, found, base, zero);
+        (slot, base, found)
+    }
+
+    /// The raw view of the record at `locator`, whose title range is `lo`:`hi`,
+    /// `len` bytes (0 for an invalid record): the region view of the range (`access`
+    /// 0x1000: written), read at the range's offset in it. An UNCOVERED record (word
+    /// 3's [`super::shader::RECORD_UNCOVERED`]: outside every region) reads its raw
+    /// twin, `raw_views() + slot`, from its own start: the host's copy of its bytes.
+    fn raw_record(&mut self, locator: V, [lo, hi, len]: [V; 3], nonuniform: bool, access: u32) -> V {
+        let c = self.cur;
+        let [tag, _, _, named] = self.record_load(locator);
+        let (zero, expected) = (self.s.m.i32(0), self.s.m.i32(super::shader::RECORD_TAG));
+        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+        let flag = self.s.m.i32(super::shader::RECORD_UNCOVERED);
+        let flagged = self.s.m.bin(c, Bin::And, named, flag);
+        let flagged = self.s.m.cmp(c, pred::NE, flagged, zero);
+        let (no, yes) = (self.s.m.bool(false), self.s.m.bool(true));
+        let uncovered = self.s.m.select(c, valid, flagged, no);
+        let (slot, base, found) = self.region_of(lo, hi, access);
+        let found = self.s.m.select(c, valid, found, no);
+        let slots = self.s.m.i32(super::shader::RECORD_SLOTS);
+        let twin = self.s.m.bin(c, Bin::And, named, slots);
+        let plane = self.s.m.i32(super::shader::raw_views());
+        let twin = self.s.m.bin(c, Bin::Add, twin, plane);
+        let index = self.s.m.select(c, uncovered, twin, slot);
+        let base = self.s.m.select(c, uncovered, zero, base);
+        let kept = self.s.m.select(c, uncovered, yes, found);
+        let len = self.s.m.select(c, kept, len, zero);
+        let h = self.s.heap_handle_at(c, index, false, nonuniform, (11 | access, 0), true);
+        self.s.address_views += 1;
+        self.based.insert(h, (base, Some(len)));
+        h
+    }
+
+    /// `off` bytes into the address view `h` (`bytes` long), as an offset into the
+    /// title memory of the view: its base plus `off`. With bounds
+    /// (`VICTORY_REC_BOUNDS`, on unless `0`) an access past the view's length
+    /// takes an offset no view has: a raw read gives 0 and a write is dropped.
+    /// Any other view's offset is `off` as it is.
+    fn at(&mut self, h: V, off: V, bytes: u32) -> V {
+        let Some(&(base, len)) = self.based.get(&h) else {
+            return off;
+        };
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Add, base, off);
+        let Some(len) = len else {
+            return at;
+        };
+        if !rec_bounds() {
+            return at;
+        }
+        let reach = self.s.m.i32(bytes.max(1) - 1);
+        let end = self.s.m.bin(c, Bin::Add, off, reach);
+        let inside = self.s.m.cmp(c, pred::IULT, end, len);
+        let outside = self.s.m.i32(0xFFFF_FFF0);
+        self.s.m.select(c, inside, at, outside)
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -8721,6 +9170,11 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
+        if super::shader::records() != 0 {
+            let v = self.record_range(slot)[3];
+            self.strides.insert(key, v);
+            return Ok(Some(v));
+        }
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -8753,6 +9207,9 @@ impl<'a> Lower<'a> {
     /// descriptor table is a place in the heap, so its views have slots too.
     fn slot_count(&mut self, src: &Source) -> Result<Option<V>, Why> {
         if !slot_counts() {
+            return Ok(None);
+        }
+        if super::shader::records() != 0 {
             return Ok(None);
         }
         let Source::Loaded { load, first } = src else {
@@ -8904,6 +9361,10 @@ impl<'a> Lower<'a> {
             }
             at = self.less_heap_start(at, sampler);
         }
+        if super::shader::records() != 0 && !sampler {
+            let whole = self.s.m.i32(!31);
+            return Ok(self.s.m.bin(c, Bin::And, at, whole));
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
@@ -8958,6 +9419,10 @@ impl<'a> Lower<'a> {
                 eprintln!("FROM-MEMORY scalar load at {:?}: {} {:?} layout {:?}", load, li.name(), a, self.x.native.layout.iter().map(|p| (p.root, p.slot, p.user_data, p.sgprs)).collect::<Vec<_>>());
             }
             addr = self.less_heap_start(addr, sampler);
+        }
+        if super::shader::records() != 0 && !sampler {
+            let whole = self.s.m.i32(!31);
+            return Ok(self.s.m.bin(c, Bin::And, addr, whole));
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
@@ -13124,6 +13589,7 @@ impl<'a> Lower<'a> {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let x = self.narrow_load(byte, bits, signed, |l, at| {
+                    let at = l.at(h, at, 4);
                     let r = l.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -13162,15 +13628,17 @@ impl<'a> Lower<'a> {
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
             let at = self.begin_guarded(guard);
+            let word = self.at(h, aligned, 4);
             for (op, x) in [(and, keep), (or, set)] {
-                let args = [h, op, aligned, iu, iu, x];
+                let args = [h, op, word, iu, iu, x];
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
             if bits == 16 {
                 let second = self.begin_guarded(Some(straddles));
+                let next_word = self.at(h, next, 4);
                 for (op, x) in [(and, keep_next), (or, set_next)] {
-                    let args = [h, op, next, iu, iu, x];
+                    let args = [h, op, next_word, iu, iu, x];
                     self.s
                         .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
                 }
@@ -13186,7 +13654,9 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let byte = self.at(h, byte, 4);
+                    (h, [byte, iu, iu])
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -13196,7 +13666,11 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (12 | u, stride))?;
                     (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => {
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = self.at(h, off, 4);
+                    (h, [off, iu, iu])
+                }
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -13313,7 +13787,9 @@ impl<'a> Lower<'a> {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        let h = self.handle(site, src, false, (11 | u, 0))?;
+                        let byte = self.at(h, byte, 4 * count);
+                        args.push(h);
                         args.extend([byte, iu]);
                     }
                     Some(index) => {
@@ -13325,7 +13801,9 @@ impl<'a> Lower<'a> {
                         args.extend([index, off]);
                     }
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        let h = self.handle(site, src, false, (11 | u, 0))?;
+                        let off = self.at(h, off, 4 * count);
+                        args.push(h);
                         args.extend([off, iu]);
                     }
                 }
@@ -13390,6 +13868,7 @@ impl<'a> Lower<'a> {
                 let within = self.s.m.bin(c, Bin::And, byte, k3);
                 let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
                 let dwords = count.div_ceil(2);
+                let aligned = self.at(h, aligned, 4 * dwords);
                 let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
                 let l = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, aligned, iu, mask, align]);
                 let mut ws = Vec::new();
@@ -13440,6 +13919,7 @@ impl<'a> Lower<'a> {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let byte = self.at(h, byte, 4 * count);
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -13466,6 +13946,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = self.at(h, off, 4 * count);
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
