@@ -258,6 +258,7 @@ static SPLIT_SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// all; or why it is not.
 fn split_points(backlog: &VecDeque<Vec<u64>>, least: usize, parts: usize) -> Result<Vec<usize>, Refusal> {
     let mut calls = Vec::with_capacity(backlog.len());
+    let mut refused = None;
     let value = [Plain::WAIT_VALUE, Plain::WAIT_VALUE64, Plain::WRITE32, Plain::WRITE64].map(|p| p as u64);
     let copy = [Plain::COPY_RESOURCE as u64, Plain::COPY_RESOURCE_X as u64, COPY_TEXTURE];
     for (c, chunk) in backlog.iter().enumerate() {
@@ -266,17 +267,18 @@ fn split_points(backlog: &VecDeque<Vec<u64>>, least: usize, parts: usize) -> Res
             let op = chunk[i] & 0xffff;
             i += 1 + (chunk[i] >> 16) as usize;
             n += 1;
-            if value.contains(&op) {
-                return Err(Refusal::Values);
-            }
-            if copy.contains(&op) {
-                return Err(Refusal::Copies);
-            }
-            if op == HOST_WORK {
-                return Err(Refusal::HostWork);
-            }
-            if op == RESET && (c, n) != (0, 1) {
-                return Err(Refusal::Reset);
+            if refused.is_none() {
+                refused = if value.contains(&op) {
+                    Some(Refusal::Values)
+                } else if copy.contains(&op) {
+                    Some(Refusal::Copies)
+                } else if op == HOST_WORK {
+                    Some(Refusal::HostWork)
+                } else if op == RESET && (c, n) != (0, 1) {
+                    Some(Refusal::Reset)
+                } else {
+                    None
+                };
             }
         }
         calls.push(n);
@@ -284,6 +286,9 @@ fn split_points(backlog: &VecDeque<Vec<u64>>, least: usize, parts: usize) -> Res
     let total: usize = calls.iter().sum();
     if total < least || parts < 2 || backlog.len() < 2 {
         return Err(Refusal::Small);
+    }
+    if let Some(why) = refused {
+        return Err(why);
     }
     let (mut points, mut sum) = (Vec::new(), 0);
     for (c, n) in calls.iter().enumerate().take(calls.len() - 1) {
@@ -1456,5 +1461,9 @@ mod tests {
         waited[1].extend(call(Plain::WAIT_VALUE as u64, &[0, 0, 0], &[]));
         assert_eq!(split_points(&waited, 600, 4), Err(Refusal::Values));
         assert_eq!(split_points(&backlog(vec![draws(100), draws(100)]), 600, 4), Err(Refusal::Small));
+        // Too small is said first: a short list's wait is no reason it is not split.
+        let mut short = backlog(vec![draws(100), draws(100)]);
+        short[0].extend(call(Plain::WAIT_VALUE as u64, &[0, 0, 0], &[]));
+        assert_eq!(split_points(&short, 600, 4), Err(Refusal::Small));
     }
 }
