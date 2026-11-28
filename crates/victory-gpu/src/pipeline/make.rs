@@ -1392,6 +1392,7 @@ mod tests {
                 container: Vec::new(),
                 ambient: None,
                 probe: None,
+                bvh_input: false,
                 clear_after: Vec::new(),
                 translated: OnceLock::new(),
             });
