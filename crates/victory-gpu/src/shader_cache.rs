@@ -176,6 +176,15 @@ fn build() -> [u8; 32] {
         hash.update(b"records");
         hash.update(&victory_shader::emit::RECORDS_REVISION.to_le_bytes());
         hash.update(&records.to_le_bytes());
+        // The translator's records switches (`emit/lower.rs`).
+        for name in ["VICTORY_REC_HOIST", "VICTORY_REC_BOUNDS", "VICTORY_FAST_INLINE_CBV"] {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
     }
     *hash.finalize().as_bytes()
 }

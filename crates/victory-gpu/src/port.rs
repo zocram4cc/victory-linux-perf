@@ -123,13 +123,14 @@ pub fn constants_switch_here() -> bool {
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
-struct Region {
-    start: u64,
-    end: u64,
-    heap: ID3D12Heap,
+#[derive(Clone)]
+pub(crate) struct Region {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) heap: ID3D12Heap,
     /// Bytes from the heap's first to `start`'s (a heap opened by handle holds
     /// all of the home, [`home_heap`]).
-    offset: u64,
+    pub(crate) offset: u64,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -144,7 +145,8 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the start: regions opened, their bytes; title buffers and windows
 /// placed; refused because the memory is not one stretch of a section,
 /// not committed, refused by the host; regions forgotten because the title
-/// mapped other pages there. Then, since the last line: fills read out of
+/// mapped other pages there; title view heaps of records outside the port's
+/// memory ([`open_for`]). Then, since the last line: fills read out of
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
@@ -191,27 +193,78 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
-    let at = start & !(K64 - 1);
-    let end = (start + len.max(1)).next_multiple_of(K64);
+    let (at, end) = span(start, len);
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
-        Some(i) => i,
-        None => {
-            let region = open_region(device, at, end)?;
-            regions.push(region);
-            let n = regions.len() - 1;
-            let r = &regions[n];
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
-            bounds(&regions);
-            n
-        }
-    };
+    let (i, opened) = region_index(device, &mut regions, at, end)?;
     let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, region.offset + at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    let placed = crate::inplace::place(device, &region.heap, region.offset + at - region.start, end - at)
+        .map_err(|e| (6, format!("no buffer placed in the region: {e}")))
+        .map(|buffer| {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+            Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at }
+        });
+    drop(regions);
+    if opened {
+        // Opened stays opened: records see the region even if the buffer was refused.
+        crate::records_memory::regions_changed();
+    }
+    placed
+}
+
+/// The 64 KiB pages `[at, end)` that hold `[start, start + len)`.
+fn span(start: u64, len: u64) -> (u64, u64) {
+    let at = start & !(K64 - 1);
+    (at, (start + len.max(1)).next_multiple_of(K64))
+}
+
+/// The index of the region holding `[at, end)` (and whether it was opened
+/// now), opening one if none does.
+fn region_index(device: &ID3D12Device, regions: &mut Vec<Region>, at: u64, end: u64) -> Result<(usize, bool), (usize, String)> {
+    if let Some(i) = regions.iter().position(|r| r.start <= at && end <= r.end) {
+        return Ok((i, false));
+    }
+    let region = open_region(device, at, end)?;
+    regions.push(region);
+    let n = regions.len() - 1;
+    let r = &regions[n];
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
+    bounds(regions);
+    Ok((n, true))
+}
+
+/// Opens the region holding `[start, start + len)` if none does, for the title
+/// view heaps that records read through it ([`crate::records_memory`]). Only
+/// where [`wanted`] says the memory is the port's. A refusal is counted and
+/// logged as [`place_for`]'s are: code 8 for memory the port does not hold.
+pub(crate) fn open_for(device: &ID3D12Device, start: u64, len: u64) -> Result<(), (usize, String)> {
+    let opened = if wanted(start, len) {
+        let (at, end) = span(start, len);
+        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        region_index(device, &mut regions, at, end)
+    } else {
+        Err((8, "not in renderer port 1's memory (VICTORY_PORT_CONSTANTS=1, below 4 GiB)".to_owned()))
+    };
+    match opened {
+        Ok((_, true)) => {
+            crate::records_memory::regions_changed();
+            Ok(())
+        }
+        Ok((_, false)) => Ok(()),
+        Err((at, why)) => {
+            let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(start = format_args!("{start:#x}"), len, why = %why, "renderer port 1: a title view heap has no records: its memory is not in place");
+            }
+            Err((at, why))
+        }
+    }
+}
+
+/// The regions as they are now, for [`crate::records_memory`]'s views.
+pub(crate) fn regions_snapshot() -> Vec<Region> {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`), as
@@ -414,6 +467,11 @@ pub(crate) fn forget(at: usize, len: usize) {
     regions.retain(|r| r.end <= at || r.start >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
+    let changed = regions.len() != before;
+    drop(regions);
+    if changed {
+        crate::records_memory::regions_changed();
+    }
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -450,7 +508,7 @@ pub(crate) fn log(frames: f64) {
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+         forgotten (other pages mapped there); {} title view heaps of records outside it",
         s[0],
         s[1] >> 20,
         s[2],
@@ -463,6 +521,7 @@ pub(crate) fn log(frames: f64) {
         s[5],
         s[6],
         s[7],
+        s[8],
     );
 }
 

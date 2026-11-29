@@ -5690,6 +5690,17 @@ fn copied_over(buffers: &BTreeMap<(u64, usize), Entry>, windows: &BTreeMap<(u64,
         || windows.range((at.saturating_sub(longest_window()), 0)..(end, 0)).any(|(key, s)| key.0 + key.1 > at && s.place.is_none())
 }
 
+/// Whether a copy (not memory in place) holds any of `[start, start + len)`:
+/// what a shader writes to those bytes in place would not reach it, and what
+/// reads the copy would not see it (records: such a range is not read and
+/// written by address, `crate::records::describe`). Locks as the callers of
+/// [`copied_over`] do: the buffers, then the windows.
+pub(crate) fn copied(start: u64, len: u64) -> bool {
+    let buffers = buffers_read();
+    let windows = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    copied_over(&buffers, &windows, start, start.saturating_add(len.max(1)))
+}
+
 /// What is in place over any of `[at, end)` is taken out of both tables and
 /// retired, as [`in_place_let_go`] does: the next ask makes a copy or opens
 /// the memory anew.
