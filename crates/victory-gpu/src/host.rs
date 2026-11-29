@@ -7407,6 +7407,16 @@ impl HostList {
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
+                // D3D12_RESOURCE_STATE_GENERIC_READ = 0xACF (all read-only states
+                // including COPY_SOURCE, PIXEL/NON_PIXEL_SHADER_RESOURCE, CBV/VB/IB,
+                // INDIRECT_ARGUMENT). If the resource is already in a pure read state
+                // that is a superset of `wanted`, keep `before` with no barrier drain
+                // (`VICTORY_READ_ELIDE=1`; ECHOZwei/TRIDENT 013fe25ad).
+                const GENERIC_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+                let cur = o.get().1;
+                if read_elide() && cur != 0 && (cur & !GENERIC_READ) == 0 && wanted != 0 && (wanted & !cur) == 0 {
+                    return None;
+                }
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
@@ -7415,7 +7425,21 @@ impl HostList {
             }
         }
     }
+}
 
+/// Whether a title's barrier to a read state the resource is already in, as
+/// part of a wider read-only state, is left out ([`HostList::transition`];
+/// `VICTORY_READ_ELIDE=1`, off by default; ECHOZwei/TRIDENT 013fe25ad). With
+/// `VICTORY_AB=<s>,VICTORY_READ_ELIDE` on and off while the title runs.
+fn read_elide() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_READ_ELIDE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_READ_ELIDE"))
+}
+
+impl HostList {
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
