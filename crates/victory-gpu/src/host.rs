@@ -3442,6 +3442,35 @@ fn joins_asked() -> (usize, usize) {
     (parts, lists)
 }
 
+/// (`VICTORY_CP_JOIN_SUBMITS=1`, off) The parts of a joined submission
+/// ([`joins`]) go to the queue in one call, each after a global barrier that
+/// keeps execution and memory in order on vkd3d. Off on native D3D12, where
+/// changing the batch also changes legacy state decay.
+fn join_host_submits(device: &ID3D12Device) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var_os("VICTORY_CP_JOIN_SUBMITS").is_some_and(|v| v == "1")
+            || !crate::wine::on_wine()
+            || !crate::waits::precise()
+        {
+            return false;
+        }
+        // vkd3d's ID3D12DeviceExt; only IUnknown's own methods are used.
+        const VKD3D_DEVICE_EXT: windows::core::GUID =
+            windows::core::GUID::from_u128(0x11ea7a1a_0f6a_49bf_b612_3e30f8e201dd);
+        let mut ext = std::ptr::null_mut();
+        // SAFETY: the live device writes a referenced COM interface on success.
+        unsafe {
+            if device.query(&VKD3D_DEVICE_EXT, &mut ext).is_err() || ext.is_null() {
+                return false;
+            }
+            drop(windows::core::IUnknown::from_raw(ext));
+        }
+        tracing::info!("joined submissions: one queue call a submission (VICTORY_CP_JOIN_SUBMITS)");
+        true
+    })
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
@@ -6101,6 +6130,13 @@ impl Host {
             None => runs,
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        // A repeated list could reset the same prelude later in this batch.
+        let join = late
+            && !parts.is_empty()
+            && join_host_submits(&self.device)
+            && parts.iter().filter_map(|&n| runs.get(n)).all(|&first| {
+                runs.iter().filter(|&&run| std::ptr::eq(run, first)).take(2).count() == 1
+            });
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -6214,11 +6250,11 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
-        for (_run, list) in runs.iter().enumerate() {
+        for (run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            let boundary = join && run != 0 && parts.binary_search(&run).is_ok();
+            if let Some(prelude) = list.prelude(&uploads, boundary) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6228,7 +6264,7 @@ impl Host {
                 lists.len(),
                 match &own {
                     Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
-                    _ => crate::copystat::Timed::Title(_run),
+                    _ => crate::copystat::Timed::Title(run),
                 },
             ));
             lists.push(list.list.cast().ok());
@@ -6319,7 +6355,11 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let cuts: Vec<usize> = if join {
+                Vec::new()
+            } else {
+                parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
+            };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -7346,7 +7386,11 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))]) -> Option<ID3D12CommandList> {
+    ///
+    /// At a joined submission boundary (`boundary`) it is recorded even when
+    /// empty, with a global barrier first, so that the part before it ends
+    /// ahead of any work in this one, its own copies included.
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))], boundary: bool) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7446,7 +7490,7 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         let arena = if self.arena_uses.load(Ordering::Acquire) { crate::memory::card::take() } else { Vec::new() };
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() && !boundary {
             return None;
         }
         let Some((allocator, list)) = self
@@ -7461,6 +7505,20 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                if boundary {
+                    let precise = list.cast::<ID3D12GraphicsCommandList7>()?;
+                    let all = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                    }];
+                    precise.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+                    }]);
+                }
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
