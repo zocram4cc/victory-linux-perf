@@ -3327,6 +3327,7 @@ pub(crate) fn let_go_idle() {
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
     if !gone.is_empty() {
+        copies_changed();
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -4777,6 +4778,11 @@ impl Shadow {
         self.left_on_card.store(true, Ordering::Relaxed);
     }
 
+    /// Whether shader writes of it stay on the card ([`Shadow::leave_on_card`]).
+    pub(crate) fn left_on_card(&self) -> bool {
+        self.left_on_card.load(Ordering::Relaxed)
+    }
+
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);
@@ -5473,6 +5479,7 @@ static GRAIN_CHANGED: [AtomicU64; GRAIN_SLOTS] = [const { AtomicU64::new(0) }; G
 /// map's write lock, before the change is made (so is the copy `lookup` makes
 /// for an entry, which changes the entry too).
 fn touch(start: u64, end: u64) {
+    copies_changed();
     let number = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
     let first = start >> GRAIN_SHIFT;
     let last = end.saturating_sub(1).max(start) >> GRAIN_SHIFT;
@@ -5613,7 +5620,11 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        let removed: Vec<Arc<Shadow>> = keys.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if !removed.is_empty() {
+            copies_changed();
+        }
+        gone.extend(removed);
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5700,6 +5711,9 @@ fn placed_out(buffers: &mut BTreeMap<(u64, usize), Entry>, windows: &mut BTreeMa
         .filter(|(key, s)| key.0 + key.1 > at && s.place.is_some())
         .map(|(key, _)| *key)
         .collect();
+    if !keys.is_empty() {
+        copies_changed();
+    }
     gone.extend(keys.iter().filter_map(|key| windows.remove(key)));
     OWNERS[1].fetch_add(gone.len() as u64, Ordering::Relaxed);
     for shadow in gone {
@@ -6184,7 +6198,7 @@ mod one_owner_tests {
     /// `n` cells of the window grid ([`WINDOW`]), from a line of it on:
     /// private memory of the test's own, committed whole. Never let go: a
     /// heap opened on it holds its pages a moment past its last reference.
-    fn cells(n: u64) -> u64 {
+    pub(super) fn cells(n: u64) -> u64 {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         // SAFETY: an allocation of the test's own.
         let base = unsafe { VirtualAlloc(std::ptr::null(), ((n + 1) * WINDOW) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
@@ -6657,6 +6671,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        copies_changed();
         return Some(shadow);
     }
     if over && (crate::port::wanted(start, len) || crate::inplace::level() > 0) {
@@ -6677,6 +6692,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        copies_changed();
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -6704,6 +6720,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let shadow = share(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    copies_changed();
     Some(shadow)
 }
 
@@ -6754,9 +6771,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
+        let before = map.len();
         map.retain(|_, (shadow, used)| {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
+        if map.len() != before {
+            copies_changed();
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
@@ -6764,9 +6785,233 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     map.insert((address, len), (shadow.clone(), now));
+    copies_changed();
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
+}
+
+/// Bumped after each change to the host copies of title memory: under [`BUFFERS`]' lock by
+/// [`touch`], and after each change to [`LOOSE`] and [`EXACT`]. The tree that
+/// [`held_elsewhere_now`] asks is of the number it was made at.
+static COPIES_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn copies_changed() {
+    COPIES_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The host copies of title memory alive now, as (first address, end, id): the title buffers'
+/// ([`BUFFERS`]), the windows' outside buffers ([`LOOSE`]) and the single views' own ([`EXACT`]).
+fn copies_list_now() -> Vec<(usize, usize, u64)> {
+    let span = |s: &Shadow| (s.start as usize, (s.start + s.len) as usize, s.id);
+    let mut out: Vec<(usize, usize, u64)> = buffers_read().values().filter_map(|e| e.shadow.as_deref()).map(span).collect();
+    out.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().map(|s| span(s)));
+    out.extend(EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values().map(|(s, _)| span(s)));
+    out
+}
+
+/// The copies as an augmented interval tree: `entries` are `(first, end, id, the largest end under
+/// the entry)` in order of `(first, end, id)`, as [`covers`] walks them.
+struct CopiesTree {
+    epoch: u64,
+    entries: Vec<(usize, usize, u64, usize)>,
+}
+
+/// The tree [`held_elsewhere_now`] asks, while [`COPIES_GEN`] is `epoch`.
+static COPIES_SNAP: RwLock<CopiesTree> = RwLock::new(CopiesTree { epoch: 0, entries: Vec::new() });
+
+/// The interval tree of `copies` (see [`CopiesTree`]).
+fn copies_tree(copies: impl Iterator<Item = (usize, usize, u64)>) -> Vec<(usize, usize, u64, usize)> {
+    let mut entries: Vec<(usize, usize, u64, usize)> = copies.map(|(a, b, id)| (a, b, id, 0)).collect();
+    entries.sort_unstable_by_key(|&(a, b, id, _)| (a, b, id));
+    build_max_end(&mut entries);
+    entries
+}
+
+/// Sets the fourth field of each entry to the largest end under it: the middle entry of `entries`
+/// and those either side of it, split as [`covers`] splits them.
+fn build_max_end(entries: &mut [(usize, usize, u64, usize)]) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    let mid = entries.len() / 2;
+    let left = build_max_end(&mut entries[..mid]);
+    let right = build_max_end(&mut entries[mid + 1..]);
+    let max_end = entries[mid].1.max(left).max(right);
+    entries[mid].3 = max_end;
+    max_end
+}
+
+/// Pushes the parts of `[from, to)` that an entry of `entries` other than `own` covers, in no order.
+fn covers(entries: &[(usize, usize, u64, usize)], own: u64, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+    if entries.is_empty() {
+        return;
+    }
+    let mid = entries.len() / 2;
+    let (a, b, id, max_end) = entries[mid];
+    if max_end <= from {
+        return;
+    }
+    covers(&entries[..mid], own, from, to, out);
+    if id != own && a < to && b > from {
+        out.push((a.max(from), b.min(to)));
+    }
+    if a < to {
+        covers(&entries[mid + 1..], own, from, to, out);
+    }
+}
+
+/// The parts of `ranges` (title addresses, `[from, to)`) that a copy of `copies` (first, end, id)
+/// other than `own` holds as well, sorted and merged.
+fn held_elsewhere(copies: &[(usize, usize, u64)], own: u64, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let entries = copies_tree(copies.iter().copied());
+    let mut parts = Vec::new();
+    for &(from, to) in ranges {
+        if from < to {
+            covers(&entries, own, from, to, &mut parts);
+        }
+    }
+    joined(parts)
+}
+
+/// [`held_elsewhere`] of `[from, to)` among the copies alive now. The tree made for an answer serves
+/// while no copy was added or let go since ([`COPIES_GEN`]); a query then takes only a read lock.
+pub(crate) fn held_elsewhere_now(own: u64, from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to {
+        return Vec::new();
+    }
+    let now = COPIES_GEN.load(Ordering::SeqCst);
+    let mut parts = Vec::new();
+    {
+        let snap = COPIES_SNAP.read().unwrap_or_else(|e| e.into_inner());
+        if snap.epoch == now {
+            covers(&snap.entries, own, from, to, &mut parts);
+            return joined(parts);
+        }
+    }
+    // Numbered before the copies are listed: a change meanwhile leaves this tree behind.
+    let fresh = CopiesTree { epoch: now, entries: copies_tree(copies_list_now().into_iter()) };
+    covers(&fresh.entries, own, from, to, &mut parts);
+    let mut snap = COPIES_SNAP.write().unwrap_or_else(|e| e.into_inner());
+    if fresh.epoch > snap.epoch {
+        *snap = fresh;
+    }
+    joined(parts)
+}
+
+/// The copies met since the last call of [`shared_owed`] (by the change number then, and their ids).
+static OWED_MET: Mutex<(u64, std::collections::BTreeSet<u64>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+
+/// With `VICTORY_SKIP_WC_SHARED`: the parts of copies whose shader writes stayed on the card that a
+/// copy met since the last call holds as well, as (that copy, first, end). Such a copy was made from
+/// title memory, which lacks those writes, so what the card has there is fetched once for it.
+pub(crate) fn shared_owed() -> Vec<(Arc<Shadow>, usize, usize)> {
+    let now = COPIES_GEN.load(Ordering::SeqCst);
+    let mut met = OWED_MET.lock().unwrap_or_else(|e| e.into_inner());
+    if met.0 == now {
+        return Vec::new();
+    }
+    met.0 = now;
+    let copies = copies_list_now();
+    let before = std::mem::take(&mut met.1);
+    let new: Vec<(usize, usize, u64)> = copies.iter().copied().filter(|c| !before.contains(&c.2)).collect();
+    met.1 = copies.iter().map(|c| c.2).collect();
+    if new.is_empty() {
+        return Vec::new();
+    }
+    let left: Vec<Arc<Shadow>> = carded_copies().into_iter().filter(|s| s.left_on_card()).collect();
+    let spans: Vec<(usize, usize, u64)> = left.iter().map(|s| (s.start as usize, (s.start + s.len) as usize, s.id)).collect();
+    owed_to_new(&new, &spans)
+        .into_iter()
+        .filter_map(|(id, from, to)| left.iter().find(|s| s.id == id).map(|s| (s.clone(), from, to)))
+        .collect()
+}
+
+/// The parts of the copies `left` (first, end, id) that the copies `new` (the same form) hold as
+/// well, as (the left copy's id, first, end).
+fn owed_to_new(new: &[(usize, usize, u64)], left: &[(usize, usize, u64)]) -> Vec<(u64, usize, usize)> {
+    let mut owed = Vec::new();
+    for &(a, b, id) in left {
+        owed.extend(held_elsewhere(new, id, &[(a, b)]).into_iter().map(|(from, to)| (id, from, to)));
+    }
+    owed
+}
+
+#[cfg(test)]
+mod held_elsewhere_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_bytes_another_copy_holds_are_kept() {
+        // The heap's own copy (1), a view's own bytes (2), a window that
+        // reaches into the range from below (3), one that touches the
+        // view's (4), one that is elsewhere (5).
+        let copies = [(0, 1000, 1), (100, 120, 2), (0, 40, 3), (110, 130, 4), (2000, 3000, 5)];
+        assert_eq!(held_elsewhere(&copies, 1, &[(20, 500)]), [(20, 40), (100, 130)]);
+        // Nothing else holds these bytes: none are kept.
+        assert!(held_elsewhere(&copies, 1, &[(200, 500)]).is_empty());
+        // To the view's copy, the heap's is another.
+        assert_eq!(held_elsewhere(&copies, 2, &[(100, 120)]), [(100, 120)]);
+    }
+
+    #[test]
+    fn a_write_under_two_host_copies_goes_back_for_the_other() {
+        // A title buffer's copy over [0x1000, 0x3000) and a view's own bytes of its middle: the
+        // buffer's writes there are held by the view.
+        let copies = [(0x1000, 0x3000, 1), (0x1800, 0x2000, 2)];
+        assert_eq!(held_elsewhere(&copies, 1, &[(0x1800, 0x2000)]), [(0x1800, 0x2000)]);
+        assert!(held_elsewhere(&copies, 1, &[(0x1000, 0x1800)]).is_empty(), "held by the buffer alone");
+    }
+
+    #[test]
+    fn nested_large_heap_and_many_copies_match_linear_scan() {
+        // One giant 1 GiB heap + hundreds of nested/adjacent buffers.
+        let mut copies = vec![(0x1_0000_0000usize, 0x1_4000_0000usize, 1u64)];
+        for i in 0..500usize {
+            let a = 0x1_0000_0000 + i * 0x10_0000;
+            copies.push((a, a + 0x4_0000, (i + 2) as u64));
+        }
+        // Query inside the giant heap covering a sub-range overlapping 3 small copies.
+        let got = held_elsewhere(&copies, 1, &[(0x1_0022_0000, 0x1_0045_0000)]);
+        assert_eq!(got, [(0x1_0022_0000, 0x1_0024_0000), (0x1_0030_0000, 0x1_0034_0000), (0x1_0040_0000, 0x1_0044_0000)]);
+        // Query completely outside all small copies (only `own = 1` covers it).
+        assert!(held_elsewhere(&copies, 1, &[(0x1_0025_0000, 0x1_002f_0000)]).is_empty());
+        // Query for a small copy sees the enclosing giant heap.
+        assert_eq!(held_elsewhere(&copies, 2, &[(0x1_0000_0000, 0x1_0004_0000)]), [(0x1_0000_0000, 0x1_0004_0000)]);
+    }
+
+    #[test]
+    fn a_copy_met_now_owes_what_a_left_copy_holds_under_it() {
+        let left = [(0x1000, 0x3000, 1)];
+        assert_eq!(owed_to_new(&[(0x1800, 0x2800, 3)], &left), [(1, 0x1800, 0x2800)]);
+        assert!(owed_to_new(&[(0x4000, 0x5000, 3)], &left).is_empty(), "a copy elsewhere owes nothing");
+    }
+}
+
+#[cfg(test)]
+mod held_now_tests {
+    use super::*;
+
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+
+    /// The copies held now follow the copies made and let go: a view's copy made after an ask holds
+    /// its bytes at the next, and the title buffer's copy holds nothing once the buffer is let go.
+    #[test]
+    fn the_copies_held_now_follow_the_copies_made_and_let_go() {
+        assert!(crate::host::host().is_some(), "these tests need the host GPU");
+        let at = super::one_owner_tests::cells(4);
+        let res = 0x51_0100;
+        register(res, at, 4 * MIB);
+        let whole = lookup_with(at, 4 * MIB, false, false, false).expect("the title buffer's copy");
+        let (from, to) = ((at + 64 * KIB) as usize, (at + 128 * KIB) as usize);
+        assert!(held_elsewhere_now(whole.id, from, to).is_empty(), "no other copy holds it yet");
+        let view = exact(at + 64 * KIB, 64 * KIB).expect("a view's own copy, made after the last ask");
+        assert_eq!(held_elsewhere_now(whole.id, from, to), [(from, to)], "the view's copy holds it");
+        assert_eq!(held_elsewhere_now(view.id, from, to), [(from, to)], "and the title buffer's copy holds the view's");
+        unregister(res, at);
+        assert!(held_elsewhere_now(view.id, from, to).is_empty(), "the title buffer let go: its copy holds nothing");
+    }
 }
 
 /// Copies of single views' bytes made since the start.

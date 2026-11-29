@@ -11,6 +11,10 @@
 //! 1 MiB gate from Proudnoob4's fxceless/victory-fork#1268, as in PastiiJay/klbf-lab e0a91ea.
 //! Here also: a later reservation that is not write-combined takes the place of those it
 //! overlaps, so reused addresses are not taken for write-combined ones.
+//!
+//! `VICTORY_SKIP_WC_SHARED=1` (off by default) fetches back what another host copy holds of such
+//! memory all the same ([`stays`]), and a copy met later gets what the card has there once
+//! (`shadow::shared_owed`).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -124,6 +128,29 @@ pub(crate) fn skip_back(buffer_len: u64, declared: (usize, usize), bytes: u64) -
     wc
 }
 
+/// `VICTORY_SKIP_WC_SHARED=1` (off by default): with [`skip_back`], what another host copy holds
+/// is fetched back all the same. The in-run A/B's choice in a diagnostics build.
+pub(crate) fn shared() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_WC_SHARED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SKIP_WC_SHARED");
+        if on {
+            tracing::info!("write-combined title memory held by another host copy is fetched back (VICTORY_SKIP_WC_SHARED=1)");
+        }
+        on
+    })
+}
+
+/// Whether a piece [`skip_back`] found write-combined stays on the card: unless `shared` and another
+/// host copy holds it (`held`), which is then copied back.
+pub(crate) fn stays(shared: bool, held: bool) -> bool {
+    !(shared && held)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +180,12 @@ mod tests {
         note(&mut map, 0x2000, 0x1000, true);
         note(&mut map, 0x3000, 0x1000, false);
         assert!(in_wc(&map, (0x2000, 0x3000)), "next to it, not over it");
+    }
+
+    #[test]
+    fn with_the_shared_check_a_piece_another_copy_holds_is_copied_back() {
+        assert!(stays(false, true), "off: left on the card whoever holds it, as before");
+        assert!(stays(true, false), "on, and no other copy holds it: left on the card");
+        assert!(!stays(true, true), "on, and another host copy holds it: copied back");
     }
 }
