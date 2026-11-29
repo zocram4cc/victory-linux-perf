@@ -22,6 +22,69 @@ bimodal; differences under ~5 ms need ≥4 runs an arm).
   hand-off included. The card's own timestamps (`VICTORY_CARD_SPANS=1`, diag) give the real figure (below).
 - Release build (`--features scripted`), caches warm (prebuild + full `warm`, 93,821 pipelines).
 
+## Latest (2026-11-29 night): `main` = 9a78816b7
+
+Play set: `play-fast10.sh` = `bin/main-f11m` (main 9a78816b7, mimalloc) + `VICTORY_BUFFER_NO_WAIT=1 ASK_ONE_WAVE=1
+SWEEP_ASYNC=1 WIDE_WORKERS=2 PRELUDE_UPLOADS=1` (each overridable with `=0`). Rollbacks: `bin/main-f10m`, `main-f9`.
+Its validation run was dropped (the user's call): tonight's same-session baselines put it at **43.6-44.0 ms** (Series S)
+and **53.5-55.3 ms** (Series X 1440p).
+
+**Faster now: coasting with our fixes, see the end of this section (~37 ms on Series S).**
+
+### Merged since the last section
+- **Bink movie fix** `VICTORY_PRELUDE_UPLOADS=1` (main 9a78816b7, author readmet3xt-lab, from Belobug 5d6bd84):
+  title textures uploaded on the list's prelude at submission, so a movie's three-buffer ring no longer shows
+  older pictures. Confirmed by eye; frame time neutral (in-run A/B pu-ab1: −0.30 ms draw-matched, 5 pairs).
+
+### Measured tonight (release, restored save; in-run A/B draw-matched pairs unless said)
+| Switch (branch) | Effect | Verdict |
+|---|---|---|
+| `VICTORY_CBV_DIRECT_TABLES` (perf/cbv-direct): CBV tables read through the 1:1 mirror, not rebuilt | +2.85 ms (cd-ab1), +6.05 (cd-ab2b); list-thread time +12 % | worse, not merged |
+| `VICTORY_DIRECT_TABLE_MEMO` (same branch): per-list whole-table memo for direct tables | −1.30 ms (3 pairs, −7.9..+2.4); list-thread −7 % | below the 2 ms bar, not merged |
+| both together | +3.55 ms | worse |
+| `VICTORY_SKIP_WC_BACK` picture (wcab1, diag, on/off every 20 s) | no visible defect at the spawn scene | stays on |
+| `VICTORY_SETTLE_ROOM=1` (#512, B/A same exe, same session: sr-b1/sr-a1) | 44.0 vs 43.6 ms; per 1k draws 5.09 vs 5.22; list-thread 295 vs 302 ms/frame | neutral, off |
+| `SETTLE_ROOM` + `BVH_INPUT_SKIP` on Series X 1440p (x-sr1/x-sr0, 60 rows) | 52.8 vs 55.3 ms steady; frame line 53.1 vs 53.5 | within single-pair noise |
+| `VICTORY_THIN_SPLIT=1` (#516, ts-ab1) | median −0.15 ms, mean +1.03 (5 pairs); list-thread +5 % | neutral, off |
+| `VICTORY_LEAVE_OPEN=1` (#520, lr-ab1) | median −0.80 ms, mean 0.0 (3 pairs) | neutral, off |
+| `VICTORY_READ_ELIDE=1` (TRIDENT, lr-ab1) | +1.35 ms (2 pairs) | neutral, off |
+
+The batch (perf/fast-vertex = #520/#512/#516 + READ_ELIDE + BVH skip, all off) has no winner: nothing merged.
+`list::replacement_tests` (from #520) hangs with a real device even with `LEAVE_OPEN` off: its read-back waits on
+submission machinery a unit test does not run here [deduction]; noted for upstream, not a blocker.
+
+### Records port into our runtime (`perf/records`, opt-in `VICTORY_RECORDS=1`): parked
+The port crashed at the first scene switch, looked wrong and did not perform; the user parked it. State, known gaps
+and how to run: `notes/records-handover.md`. Coasting shows why: records only pays off on top of unified memory,
+which removes the copies records' tables would otherwise point into.
+
+### Upstream surveys
+- rodrion-vi v2.7.1: zero-copy work Windows-only; taken: TRIDENT GENERIC_READ elision (`VICTORY_READ_ELIDE`, neutral);
+  not applicable: HEAP_BUFFER_SLIM (no duplicate lookup in ours), GDKX barrier flags (vkd3d already ignores/skips).
+- proneonn/Vertex: Windows-only fork of our lineage; batch measured above.
+
+### Coasting (codeberg erry/coasting) with our fixes, on this machine
+Branch `ours-ft-ports` in `~/coasting/port-ours`: erry 909ead8 + PR erry/coasting#1 (records on RDNA 2:
+`VICTORY_STAND_IN_REMAKE`, `VICTORY_RECORDS_UNSHOWN_TABLES`) + four records fixes (BUSY race, heap-drop leak,
+scan after the cached copy, sfence) + `VICTORY_FIDELITYFX_HOST` (host FSR outside the 4K mode) + panel label fix.
+Diag exe (the release exe cannot be timed: scripted keys are diagnostics-only there), `VICTORY_CARD_SPANS=1`, 9-12 lines.
+
+| Run | Config | Frame | Card working | CPU preparing |
+|---|---|---|---|---|
+| b-con1/2 (earlier, PR fixes only) | defaults | 49.9 / 51.9 ms | — | ~6 |
+| co-s0 / co-fx1 | defaults (title's console FSR, translated) | 49.7 / 48.2 | 46.4 / 45.7 | 5.2 |
+| co-fx2b | + host FSR 3.1.6 (`VICTORY_FIDELITYFX_HOST=1`, our FFX 2.4.0) | 42.3 | 40.9 | 5.4 |
+| **co-best1 / 2** | **+ `VICTORY_UNIFIED_VRAM_MB=10240` (all write-combined title memory in VRAM)** | **37.7 / 37.1** | 37.9 / 35.5 | 5.8 / 5.6 |
+| x-coast2 | Series X 1440p native + `UNIFIED_VRAM_MB=10240` | 55.3 | 55.4 | 5.5 |
+
+Play it: `~/.local/share/victory/play-coast1.sh`. Coasting is card-bound: the card executes ~36 ms of a ~37 ms frame
+(ours: ~27.5 ms of card work, ~30 ms of CPU preparing). The extra card time is geometry read over PCIe: vertex and
+index data lives in the title's cacheable memory, kept in RAM (19.5 MB of views a frame, 0.1 MB in VRAM). Card copies
+of it (`VICTORY_GEOMETRY_COPIES` + `VICTORY_UM_BIG_ON_CARD`, experiments) cut card time to ~31 ms but cost ~21 ms of
+CPU (much of that geometry is written by the card's own skinning passes and must be copied back [deduction]). Work in progress:
+card copies only for buffers no shader writes. Inert or neutral there: `CARD_BUFFERS_MIN_KB=64` alone, `WINDOWS_BAR_MB=4096`,
+`BVH_INPUT_SKIP`. Full table: `notes/coasting-tuning.md`.
+
 ## Latest (2026-11-28 evening): `main` = 6e5d91f82
 
 **Play set now (18:10): `play-fast10.sh` on `bin/main-f10m`** = `main` 6e5d91f82 built with `--features mimalloc`
