@@ -4,6 +4,8 @@
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
+//! `VICTORY_SETTLE_ROOM=1|alt` gives flights more room before a wait (off by
+//! default, see [`settle_room`]).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -630,7 +632,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let keep = scratch_keep();
+    if should_trim_scratch(crate::residency::pressured(), keep, crate::residency::critical_commit) {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -1727,6 +1730,10 @@ pub(crate) struct HostList {
     /// does a constant buffer look for one that wrote its bytes
     /// ([`HostList::place_constant`]).
     has_placed: std::sync::atomic::AtomicBool,
+    /// A fresh replacement the title holds as its logically closed list, whose
+    /// native list is left open: its next reset closes it, and so does a
+    /// submission that runs it first ([`HostList::prepare_replacement`]).
+    left_open: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2495,24 +2502,49 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// With `VICTORY_SCRATCH_KEEP=1`, reuse the bounded spare pool through
+/// ordinary RAM pressure. Sample commit only when it can affect the sweep.
+fn should_trim_scratch(pressure: bool, keep: bool, critical_commit: impl FnOnce() -> bool) -> bool {
+    pressure && (!keep || critical_commit())
+}
+
+/// Whether [`should_trim_scratch`] keeps the spare pool (`VICTORY_SCRATCH_KEEP=1`,
+/// off by default; `VICTORY_AB` can switch it in-run).
+fn scratch_keep() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_SCRATCH_KEEP") {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switch::on("VICTORY_SCRATCH_KEEP"));
+    *ON
+}
+
+/// Whether a replacement list is left open for its title (`VICTORY_LEAVE_OPEN=1`,
+/// off by default; `VICTORY_AB` can switch it in-run).
+fn leave_open() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_LEAVE_OPEN") {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::switch::on("VICTORY_LEAVE_OPEN"));
+    *ON
+}
+
 /// Lets go of the scratch chunks kept idle, when the system is short of
 /// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
+    let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        std::mem::replace(&mut *spare, Spare::new())
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    let count = freed.kept.len() as u64;
+    let bytes: u64 = freed.kept.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    scratch_release::release(freed);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -3244,9 +3276,10 @@ mod relay_tests {
 /// all at once ran the slots out before (run 45).
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
+    let base = *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
-    })
+    });
+    settle_room::list_limit(base, settle_room::on())
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -3732,7 +3765,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         // copy of its own there. With [`card_steps`] the pages of the
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
-        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
+        let mut runs_left = settle_room::merge_budget(card_steps::stage() > 0, settle_room::on());
         UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
@@ -4430,7 +4463,9 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 pub(crate) mod ring;
+mod scratch_release;
 mod send;
+mod settle_room;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4855,6 +4890,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
+                left_open: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6055,6 +6091,8 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        // Keep the same limit if an `alt` phase ends while this flight is waiting.
+        let limit = late_most();
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -6078,7 +6116,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -6088,7 +6126,7 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -6355,6 +6393,14 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // A replacement left open can be submitted again without a title reset,
+        // even on a synchronous queue that never detaches it: it is closed here,
+        // before any preparation, for repeated entries too.
+        for list in runs {
+            if list.is_left_open() {
+                list.close();
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7195,8 +7241,25 @@ impl HostList {
         times
     }
 
+    /// Only called on a newly created or just-reset list from the idle pool,
+    /// before handing it to the title as its logically closed replacement.
+    /// Left open with `VICTORY_LEAVE_OPEN=1`; closed at once otherwise.
+    pub(crate) fn prepare_replacement(&self) {
+        if leave_open() {
+            self.left_open.store(true, Ordering::Release);
+        } else {
+            self.close();
+        }
+    }
+
+    /// Whether the list was left open and its title has not reset it yet.
+    pub(crate) fn is_left_open(&self) -> bool {
+        self.left_open.load(Ordering::Acquire)
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        self.left_open.store(false, Ordering::Release);
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -7253,6 +7316,14 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // A replacement left open has recorded nothing, so its native list
+        // closes here, before its allocator resets.
+        if self.left_open.swap(false, Ordering::AcqRel) {
+            // SAFETY: nothing records into it, and nothing executes it.
+            if let Err(e) = unsafe { self.list.Close() } {
+                fail(format_args!("a discarded host command list did not close ({e})"));
+            }
+        }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let texture_backs = {
             let mut deferred = self.deferred();
@@ -11959,7 +12030,17 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::Spare;
+    use super::{Spare, should_trim_scratch};
+
+    #[test]
+    fn keeping_idle_scratch_changes_only_noncritical_pressure_sweeps() {
+        for keep in [false, true] {
+            assert!(!should_trim_scratch(false, keep, || panic!("no pressure")));
+        }
+        assert!(should_trim_scratch(true, false, || panic!("ordinary sweep")));
+        assert!(!should_trim_scratch(true, true, || false));
+        assert!(should_trim_scratch(true, true, || true));
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
@@ -12202,6 +12283,56 @@ mod refresh_tests {
                 unsafe { std::ptr::copy_nonoverlapping((self.data + a) as *const u8, card.2[a..b].as_mut_ptr(), b - a) };
             }
         }
+    }
+
+    #[test]
+    fn settle_room_merges_without_waiting_and_preserves_flight_bytes() {
+        // Five 64 KiB blocks, each with 128 separate changes too long for
+        // a word scatter. The flight also writes in the gaps between them.
+        const LEN: usize = 5 * PAGE;
+        const STRIDE: usize = 512;
+        let mut expected = vec![0u8; LEN];
+        for chunk in expected.chunks_exact_mut(STRIDE) {
+            chunk[..320].fill(0x35);
+            chunk[STRIDE - 4..].fill(0x72);
+        }
+        let run = |extra| {
+            let at = title(LEN, false);
+            let copy = Carded::new(at, LEN, 0);
+            copy.shadow.update(at, LEN);
+            copy.send();
+            copy.shadow.writing(at, LEN);
+            let (fence, fetched) = {
+                let mut card = copy.card.lock().unwrap();
+                for (i, chunk) in card.2.chunks_exact_mut(STRIDE).enumerate() {
+                    chunk[STRIDE - 4..].fill(0x72);
+                    // SAFETY: inside the test's private title allocation.
+                    unsafe { std::ptr::write_bytes((at + i * STRIDE) as *mut u8, 0x35, 320) };
+                }
+                (card.0, card.2.clone())
+            };
+            let mut budget = super::settle_room::merge_budget(false, extra);
+            let wait = copy.shadow.merge_under_writes(at, LEN, &mut budget);
+            assert_eq!(wait, !extra, "640 changed runs");
+            if !wait {
+                copy.send();
+            }
+            copy.shadow.card_merge_relay(0, &fetched, fence, &mut Vec::new());
+            copy.shadow.copy_back_done(&[(at, at + LEN)]);
+            if wait {
+                copy.shadow.update(at, LEN);
+                copy.send();
+            }
+            // SAFETY: the CPU is finished writing both private allocations.
+            for address in [at, copy.data] {
+                let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, LEN) };
+                assert!(bytes == expected, "title or upload bytes, extra room {extra}");
+            }
+            copy.card.into_inner().unwrap().2
+        };
+        let normal = run(false);
+        assert!(normal == expected);
+        assert!(run(true) == normal);
     }
 
     /// Everything at once: the title writes its memory on two threads, the
