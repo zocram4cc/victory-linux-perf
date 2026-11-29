@@ -443,6 +443,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Tables read where the title has them in this list: (table, slot count,
+    /// contents) → for which readers their entries were brought up to date
+    /// (`VICTORY_DIRECT_TABLE_MEMO`).
+    direct_tables: std::collections::HashMap<(u64, u32, u64), DirectTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, that heap's identity
     /// (`HostHeap::id`), first, count; given back when the list has run, is
     /// reset or released.
@@ -655,6 +659,7 @@ impl State {
             self.release_slots();
         }
         self.fresh_tables.clear();
+        self.direct_tables.clear();
         self.entry_memo.clear();
         self.view_memo.clear();
         self.recording = 0;
@@ -4494,6 +4499,38 @@ impl State {
         Some(view)
     }
 
+    /// Whether the table `group` names, which holds constant buffers, is read
+    /// where the title has it ([`crate::port_cbv::direct_tables`]): every
+    /// constant buffer the shader declares in it is title memory in place, on
+    /// 16 bytes, so the raw twin of its title slot shows the same bytes a
+    /// table made afresh would. A table the shader indexes is made afresh as
+    /// before: which of its constant buffers it reads is not known here.
+    fn constants_direct(&self, group: &TableGroup, compute: bool) -> bool {
+        if !crate::port_cbv::direct_tables() {
+            return false;
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return false;
+        };
+        let direct = group.indexed.is_empty()
+            && group
+                .entries
+                .iter()
+                .filter(|u| u.kind == ResourceType::Cbv)
+                .all(|u| {
+                    let Some(View::Constant(address, size)) =
+                        crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                    else {
+                        return false;
+                    };
+                    crate::shadow::find(address, u64::from(size))
+                        .filter(|shadow| shadow.in_place())
+                        .is_some_and(|shadow| crate::port_cbv::raw_ok(shadow.gpu(address)))
+                });
+        crate::port_cbv::table_direct(direct);
+        direct
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -4513,11 +4550,45 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        // Tables read where the title has them whose entries this list brought
+        // up to date for this reader with nothing changed since (as for tables
+        // made afresh: `fresh_tables`), and those to note once they are.
+        let memo = direct_table_memo() && ready_once();
+        let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+        let mut known = [0u64; 4];
+        let mut noted: Few<(u64, u32, u64), 16> = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+            let root = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => Some(table),
+                _ => None,
+            };
+            let key = match root {
+                Some(table) if memo && !group.has_uav && group.indexed.is_empty() && group.half.is_empty() => {
+                    let n = group.max_dword / 8 + 1;
+                    let mut h = RecordHash::default();
+                    for k in 0..n {
+                        // SAFETY: a descriptor slot in title memory (the plan's reach of the table).
+                        h.add(unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
+                    }
+                    Some((table, n, h.0))
+                }
+                _ => None,
+            };
+            if let Some(key) = key
+                && let Some(seen) = self.direct_tables.get(&key)
+                && seen.epoch == list.epoch()
+                && let Some(&(_, depth)) = seen.ready.iter().find(|(r, _)| *r == reader)
+            {
+                if depth {
+                    TESTED_DEPTH.set((reader.3, true));
+                }
+                known[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                continue;
+            }
+            let needs_snapshot = group.has_cbv && !self.constants_direct(group, compute)
+                || match root {
+                    Some(table) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
                     }),
@@ -4526,8 +4597,8 @@ impl State {
             // (fxceless #927) A table with a 16-bit float or signed buffer view where the
             // shader moves halves is made afresh, with that view in the unsigned format of
             // the same layout: the title's own slot keeps the title's format.
-            let halved = match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::Table(table)) => group.half.iter().any(|&at| {
+            let halved = match root {
+                Some(table) => group.half.iter().any(|&at| {
                     let Some(view) = crate::descriptor::view(table + u64::from(at) * 4) else {
                         return false;
                     };
@@ -4546,12 +4617,32 @@ impl State {
             };
             if needs_snapshot || halved {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            } else if let Some(key) = key {
+                noted.push(key);
             }
         }
+        // (Whether the tested depth target was read is told of the tables
+        // noted together: at worst one is said to read it that does not.)
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
+            if !selected_slot(&fresh, group.slot) && !selected_slot(&known, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
+            }
+        }
+        if !noted.is_empty() {
+            // (The epoch as it is now: what this changed itself it need not
+            // do again.)
+            let epoch = list.epoch();
+            let depth = TESTED_DEPTH.get().1;
+            for &key in noted.iter() {
+                let seen = self.direct_tables.entry(key).or_insert(DirectTable { epoch, ready: Vec::new() });
+                if seen.epoch != epoch {
+                    seen.epoch = epoch;
+                    seen.ready.clear();
+                }
+                if seen.ready.len() < 16 && !seen.ready.iter().any(|(r, _)| *r == reader) {
+                    seen.ready.push((reader, depth));
+                }
             }
         }
         let mut made = Few::default();
@@ -5544,6 +5635,27 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// A table read where the title has it, in a list ([`State::tables`]): as
+/// [`FreshTable`], without slots of its own.
+struct DirectTable {
+    epoch: u64,
+    ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Whether a table read where the title has it that a list reads again, with
+/// its records and the list unchanged since, is left as it is, as a table
+/// made afresh is ([`ready_once`]; `VICTORY_DIRECT_TABLE_MEMO=1`, off by
+/// default): its entries are otherwise gone through at every draw. With
+/// `VICTORY_AB=<s>,VICTORY_DIRECT_TABLE_MEMO` on and off while the title
+/// runs.
+fn direct_table_memo() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_DIRECT_TABLE_MEMO") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DIRECT_TABLE_MEMO"))
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

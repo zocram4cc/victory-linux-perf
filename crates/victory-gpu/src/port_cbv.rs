@@ -46,10 +46,32 @@ pub(crate) fn in_place_on() -> bool {
     on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
+/// Whether a table holding constant buffers that are all title memory in
+/// place, on 16 bytes, is read where the title has it, as the other tables
+/// are, instead of being made afresh for the draw
+/// (`VICTORY_CBV_DIRECT_TABLES=1`, off by default; with the port and its
+/// in-place half on). The shader reads such a constant buffer through the
+/// raw twin of the title's slot, which is a raw view of the same bytes the
+/// table made afresh would show: what is left out is the making of it (slots,
+/// views, the per-draw hash of the table). With
+/// `VICTORY_AB=<s>,VICTORY_CBV_DIRECT_TABLES` on and off while the title
+/// runs.
+pub(crate) fn direct_tables() -> bool {
+    if !in_place_on() {
+        return false;
+    }
+    if let Some(on) = crate::ab::pick("VICTORY_CBV_DIRECT_TABLES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CBV_DIRECT_TABLES"))
+}
+
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// slots' constant buffers whose twin is a raw view; tables holding constant
+/// buffers read where the title has them, made afresh all the same.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -68,6 +90,12 @@ pub(crate) fn twinned() {
     STATS[4].fetch_add(1, Relaxed);
 }
 
+/// A table holding constant buffers was looked at with [`direct_tables`] on:
+/// read where the title has it (`direct`) or made afresh.
+pub(crate) fn table_direct(direct: bool) {
+    STATS[if direct { 5 } else { 6 }].fetch_add(1, Relaxed);
+}
+
 /// Whether a constant buffer at host address `gpu` can be a raw view of
 /// those bytes: on 16 bytes.
 pub(crate) fn raw_ok(gpu: u64) -> bool {
@@ -82,12 +110,15 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin; \
+         tables holding constant buffers read where the title has them: {:.0}, made afresh: {:.0}",
         s[0],
         s[1] / 1024.0,
         s[2],
         s[3],
         s[4],
+        s[5],
+        s[6],
     );
 }
 
