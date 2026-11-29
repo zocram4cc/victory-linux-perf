@@ -133,6 +133,8 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// The copy itself, for [`TOUCHED`]: set when it is listed in [`CARDED`].
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
     /// With [`send_hashed`]: per 64 KiB piece, a hash of the CPU's side as the
@@ -396,6 +398,30 @@ pub(crate) fn card_room_kept() -> u64 {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// The copies in the card's memory whose `touched` went from false to true
+/// since [`card_dirty`] last took them: it looks at these only (with
+/// `VICTORY_CARD_DIRTY_SCAN=1`, at all of [`CARDED`], as before). Walking all
+/// of them at each submission was about 10% of the submitting thread in the
+/// fork this comes from (its profile, not measured here).
+static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// `VICTORY_CARD_DIRTY_SCAN=1`: [`card_dirty`] walks every copy, as before.
+fn card_dirty_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_DIRTY_SCAN").is_some_and(|v| v == "1"))
+}
+
+/// Lists a new copy in the card's memory ([`CARDED`]), and once in
+/// [`TOUCHED`] so that a change made before it knew itself is not missed.
+fn list_carded(shadow: &Arc<Shadow>) {
+    let weak = Arc::downgrade(shadow);
+    if let Some(card) = &shadow.card {
+        let _ = card.me.set(weak.clone());
+    }
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -705,40 +731,63 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+///
+/// The copies looked at are those touched since the last call ([`TOUCHED`]);
+/// with `VICTORY_CARD_DIRTY_SCAN=1`, all of [`CARDED`].
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
+    if card_dirty_scan() {
+        // Not read in this mode: emptied, so that it does not grow.
+        TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|weak| {
+            let Some(shadow) = weak.upgrade() else {
+                return false;
+            };
+            if let Some(ranges) = take_card_dirty(&shadow, sent_as, fetched) {
+                out.push((shadow, ranges));
+            }
+            true
+        });
+        return out;
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| weak.strong_count() > 0);
+    }
+    let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    for weak in touched {
         let Some(shadow) = weak.upgrade() else {
-            return false;
+            continue;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let ranges = {
-                    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                    joined(std::mem::take(&mut *dirty))
-                };
-                // (With `VICTORY_CARD_SEND_HASHED`, what the card's side holds
-                // goes up no more, and is not noted as sent either.)
-                let ranges = if send_hashed() { shadow.hashed_send(ranges) } else { ranges };
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
+        if let Some(ranges) = take_card_dirty(&shadow, sent_as, fetched) {
             out.push((shadow, ranges));
         }
-        true
-    });
+    }
     out
+}
+
+/// [`card_dirty`] of one copy: its changed ranges, if it was touched and some
+/// were left. With [`relay`] they are noted as sent by `sent_as`, as above.
+fn take_card_dirty(shadow: &Shadow, sent_as: u64, fetched: u64) -> Option<Vec<(usize, usize)>> {
+    let c = shadow.card.as_ref()?;
+    if !c.touched.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let ranges = {
+        let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        joined(std::mem::take(&mut *dirty))
+    };
+    // (With `VICTORY_CARD_SEND_HASHED`, what the card's side holds
+    // goes up no more, and is not noted as sent either.)
+    let ranges = if send_hashed() { shadow.hashed_send(ranges) } else { ranges };
+    if relay() {
+        let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.forget(fetched);
+        sent.note_joined(sent_as, ranges.clone());
+    }
+    (!ranges.is_empty()).then_some(ranges)
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -4963,7 +5012,11 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 
     /// [`send_hashed`]: of `ranges` (offsets in the copy, taken to go up, in
@@ -5346,6 +5399,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 hashes: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -5504,6 +5558,7 @@ mod land_tests {
             sent: Mutex::default(),
             hashes: Mutex::default(),
                 touched: Default::default(),
+            me: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -5961,6 +6016,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     hashes: Mutex::default(),
                 touched: Default::default(),
+                    me: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5986,7 +6042,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            list_carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -6200,10 +6256,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         hashes: Mutex::default(),
         touched: Default::default(),
+        me: Default::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    list_carded(&shadow);
     Some(shadow)
 }
 
@@ -6293,6 +6350,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 hashes: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -6311,7 +6369,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        list_carded(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
