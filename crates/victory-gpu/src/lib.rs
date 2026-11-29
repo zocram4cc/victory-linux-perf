@@ -87,6 +87,8 @@ mod primitive;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
+mod records;
+#[cfg(windows)]
 mod records_memory;
 pub mod remap;
 #[cfg(all(windows, feature = "diagnostics"))]

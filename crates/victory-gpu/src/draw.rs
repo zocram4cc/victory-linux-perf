@@ -454,6 +454,18 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    /// Records ([`crate::records`]): the tables this list went through, by
+    /// (table, its group in the plan, whether the stage stores, the tested
+    /// depth target) → the list's epoch then and whether that read the
+    /// tested depth target (coasting's `scanned`).
+    scanned: std::collections::HashMap<(u64, usize, bool, usize), (u64, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// And the views it brought up to date, by record key → the list's epoch
+    /// then, the tested depth target and whether that read it (`ready`).
+    ready: std::collections::HashMap<u64, (u64, usize, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Records' counts of this list (tables gone through; views brought up
+    /// to date: fresh slots, written, again in a later epoch, first time),
+    /// told to [`crate::records::count`] when the list is done with.
+    rec_counts: [u64; 6],
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -642,6 +654,14 @@ impl State {
     /// reads slots others may have taken (logged once).
     /// With VICTORY_RECLAIM_DYNAMIC=1 the list keeps its reservations for replay.
     pub(crate) fn tables_done(&mut self) {
+        for (k, &n) in self.rec_counts.iter().enumerate() {
+            if n != 0 {
+                crate::records::count(crate::records::SCANNED + k, n);
+            }
+        }
+        self.rec_counts = [0; 6];
+        self.scanned.clear();
+        self.ready.clear();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1921,6 +1941,20 @@ impl State {
                 h => crate::descriptor::heap(h as This).start as u32,
             };
         }
+        // Records: the slot of the view of the bound title view heap's
+        // records. A heap that has none (its memory could not be given to
+        // the card) reads through slot 0, a null view: its records name
+        // nothing, and the draw's tables read nothing.
+        if kind == victory_shader::emit::USER_RECORDS {
+            let start = match self.heaps[0] {
+                0 => return 0,
+                h => crate::descriptor::heap(h as This).start,
+            };
+            return crate::records_memory::heap_view(start).unwrap_or_else(|| {
+                once!(start = format_args!("{start:#x}"), "records: a title view heap without a view of its records: its tables read nothing");
+                0
+            });
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -1991,10 +2025,7 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => crate::descriptor::heap(h as This).host(),
-        }?;
+        let (_, heap) = self.view_host()?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         // (What it may write: its root views of unordered access.)
         let written: Vec<u64> = t
@@ -2030,6 +2061,20 @@ impl State {
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| h.index(handle).is_some())
+    }
+
+    /// The view heap the draw's views are in and its host heap: with records,
+    /// the canonical one (the title's view heaps have no host heap then);
+    /// else the title's bound one (coasting's `view_heap`).
+    fn view_host(&self) -> Option<(&'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)> {
+        if let Some(c) = crate::records::canon() {
+            return Some((crate::records::heap()?, c.host));
+        }
+        if self.heaps[0] == 0 {
+            return None;
+        }
+        let heap: &'static crate::descriptor::Heap = crate::descriptor::heap(self.heaps[0] as This);
+        Some((heap, heap.host()?))
     }
 
     /// Brings the host list up to date for a draw; false if the draw cannot
@@ -2142,6 +2187,31 @@ impl State {
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        // Records: the canonical view heap is the one bound, its reserved
+        // views (the title heaps' records, the regions of title memory in
+        // place, their page directory, the rows) made again when what they
+        // show changed, and the textures its slots pick by index looked at
+        // once a frame, before anything asks for them.
+        let canon = crate::records::canon();
+        if let Some(c) = canon {
+            static VIEWS: AtomicU64 = AtomicU64::new(u64::MAX);
+            if VIEWS.load(Ordering::Acquire) != crate::records_memory::views_changed() {
+                // One thread makes them (two writing the same slots at once
+                // would race on the descriptors).
+                static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+                if VIEWS.load(Ordering::Acquire) != crate::records_memory::views_changed() {
+                    VIEWS.store(crate::records_memory::make_views(c.host, victory_shader::emit::records()), Ordering::Release);
+                }
+            }
+            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+            let frame = crate::frame::current();
+            if FRAME.swap(frame, Ordering::Relaxed) != frame
+                && let Some(heap) = crate::records::heap()
+            {
+                self.heap_textures(list, heap, c.host);
+            }
+        }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -2155,7 +2225,7 @@ impl State {
             let reads_tables = p.stages.iter().any(|s| {
                 s.translated().used.iter().any(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler)
             });
-            let heap_set = self.heaps[0] != 0 && crate::descriptor::heap(self.heaps[0] as This).host().is_some();
+            let heap_set = canon.is_some() || self.heaps[0] != 0 && crate::descriptor::heap(self.heaps[0] as This).host().is_some();
             if drop_for_no_heap(reads_tables, heap_set) {
                 no_heap_dropped(&p.name);
                 return false;
@@ -2182,6 +2252,9 @@ impl State {
                         view_heap = Some(host_heap.heap.clone());
                     }
                 }
+            }
+            if let Some(c) = canon {
+                view_heap = Some(c.host.heap.clone());
             }
             if fallback && view_heap.is_none() {
                 view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
@@ -2246,7 +2319,10 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = match canon {
+                Some(c) => self.record_tables(list, c, &t.tables, compute),
+                None => self.tables(list, &t.tables, compute),
+            };
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2523,11 +2599,7 @@ impl State {
             }
             return true;
         }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.view_host() else {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -2593,11 +2665,7 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, host)) = self.view_host() else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
@@ -2769,21 +2837,14 @@ impl State {
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
-        } else if first && early_ms > 0 {
+        } else if first && early_ms > 0 && !crate::records::on() {
+            // (With records the pass runs once a frame over the canonical
+            // slots when the frame's first draw is bound, `bind`.)
             (early_ms, 64 << 20)
         } else {
             return;
         };
-        let Some(heap) = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())
-        else {
-            return;
-        };
-        let Some(host) = heap.host() else {
+        let Some((heap, host)) = self.view_host() else {
             return;
         };
         let bake = bake && left > 0;
@@ -3862,7 +3923,7 @@ impl State {
         kind: ResourceType,
         (slot, offset): (u8, u32),
     ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
-        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        let (heap, index) = self.entry_place(compute, slot, offset)?;
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         })?;
@@ -3878,14 +3939,30 @@ impl State {
             View::Shader(r, _) | View::Unordered(r, ..) => r,
             _ => return None,
         };
+        let host = crate::resource::host_resource(resource as This)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        Some((desc, heap.gpu_handle(index)))
+    }
+
+    /// Where in the bound view heap the view a shader reads through a table
+    /// at (root parameter, dwords into the table) is: with records, the
+    /// canonical slot its record names (coasting's `entry_index`); else its
+    /// title slot, or where the table was made for the draw
+    /// (`ambient_tables`).
+    fn entry_place(&self, compute: bool, slot: u8, offset: u32) -> Option<(&'static crate::descriptor::host::HostHeap, u32)> {
+        if let Some(c) = crate::records::canon() {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                return None;
+            };
+            return Some((c.host, crate::records::slot_at(table + u64::from(offset) * 4)?));
+        }
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
             Some(m) => m.1,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
-        let host = crate::resource::host_resource(resource as This)?;
-        // SAFETY: a live resource.
-        let desc = unsafe { host.GetDesc() };
-        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        Some((heap, (start + offset * 4) / 32))
     }
 
     /// The place in the bound view heap of the view a shader of the bound
@@ -3898,15 +3975,11 @@ impl State {
         kind: ResourceType,
         (slot, offset): (u8, u32),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        let (heap, index) = self.entry_place(compute, slot, offset)?;
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         })?;
-        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
-            Some(m) => m.1,
-            None => self.user_value(compute, slot, RootType::Table, 0),
-        };
-        Some(heap.gpu_handle((start + offset * 4) / 32))
+        Some(heap.gpu_handle(index))
     }
 
     /// The light probe after a draw or dispatch (`crate::lightprobe`).
@@ -4492,6 +4565,241 @@ impl State {
             host.slot_tabled(index);
         }
         Some(view)
+    }
+
+    /// Records ([`crate::records`], coasting's `record_tables`): a draw's
+    /// descriptor tables as its shaders find them themselves, through the
+    /// records of the title's view heap and the canonical slots they name.
+    /// Nothing is made for the draw: what is left is bringing up to date
+    /// what the views show ([`readable`]), once a list for a table that does
+    /// not change, and making a canonical slot not made yet. Sampler tables
+    /// are as before. The tables' user words stay their offsets in the
+    /// title's heap ([`Self::user_value`]), which the shaders read the
+    /// records at: nothing is returned to put there instead.
+    fn record_tables(&mut self, list: &HostList, c: &'static crate::records::Canon, plan: &TablePlan, compute: bool) -> Few<(u8, u32), 16> {
+        for group in &plan.groups {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            // (Not in a heap of the title's: nothing of ours to read there.)
+            let Some(heap) = self.heap_of(table) else {
+                continue;
+            };
+            if heap.samplers() {
+                for u in &group.entries {
+                    self.table_entry(list, u, compute);
+                }
+                continue;
+            }
+            self.scan(list, c, group, table, compute);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.rec_audit(c, plan, compute);
+        Few::default()
+    }
+
+    /// Diagnostics (`VICTORY_REC_AUDIT=1`; after coasting's `rec_audit`):
+    /// whether what a draw's shaders will find through the records is the
+    /// view the title put in its table. A record read through its canonical
+    /// slot must have that slot made from it (`quick_key`); one read by
+    /// address must lie in a region of title memory in place. Counts by the
+    /// view's kind every 4,096 tables, and the first examples.
+    #[cfg(feature = "diagnostics")]
+    fn rec_audit(&self, c: &'static crate::records::Canon, plan: &TablePlan, compute: bool) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use victory_shader::emit::{RECORD_BUFFER, RECORD_SLOTS, RECORD_UNCOVERED};
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REC_AUDIT").is_some_and(|v| v == "1")) {
+            return;
+        }
+        // By the view's kind (shader, placed, unordered, constant, other):
+        // entries looked at, through a slot not made from them, by address
+        // outside the regions, records naming no slot and no address.
+        static COUNTS: [[AtomicU64; 4]; 5] = [const { [const { AtomicU64::new(0) }; 4] }; 5];
+        static TABLES: AtomicU64 = AtomicU64::new(0);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        for group in &plan.groups {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            if self.heap_of(table).is_none_or(|heap| heap.samplers()) {
+                continue;
+            }
+            for &(k, _) in &group.by_descriptor {
+                let at = table + u64::from(k) * 32;
+                // SAFETY: a descriptor slot of the title's view heap.
+                let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+                let Some(view) = crate::descriptor::view(at).filter(|_| words[0] == crate::descriptor::VIEW_TAG) else {
+                    continue;
+                };
+                let kind = match &view {
+                    View::Shader(..) => 0,
+                    View::Placed(..) => 1,
+                    View::Unordered(..) => 2,
+                    View::Constant(..) => 3,
+                    _ => 4,
+                };
+                let slot = words[3] & RECORD_SLOTS;
+                let record = u64::from(words[2]) << 32 | u64::from(words[1]);
+                let range = match &view {
+                    &View::Constant(address, size) => Some((address, u64::from(size))),
+                    view => crate::descriptor::host::buffer_range(view),
+                };
+                let wrong = if slot != 0 {
+                    usize::from(c.host.quick_key(slot) != record)
+                } else if words[3] & RECORD_BUFFER != 0 {
+                    if range.is_some_and(|(start, len)| crate::records_memory::covered(start, len)) { 0 } else { 2 }
+                } else {
+                    3
+                };
+                COUNTS[kind][0].fetch_add(1, Relaxed);
+                if wrong != 0 {
+                    COUNTS[kind][wrong].fetch_add(1, Relaxed);
+                    if SAID.fetch_add(1, Relaxed) < 24 {
+                        tracing::warn!(
+                            "records audit: {} slot {slot} words {words:08x?} quick {:#x} range {range:x?} uncovered {} view {}",
+                            ["through a slot not made from it", "by address outside the regions", "naming no slot and no address"][wrong - 1],
+                            c.host.quick_key(slot),
+                            words[3] & RECORD_UNCOVERED != 0,
+                            format!("{view:?}").chars().take(200).collect::<String>()
+                        );
+                    }
+                }
+            }
+        }
+        if TABLES.fetch_add(1, Relaxed) % 4096 == 4095 {
+            let n = COUNTS.each_ref().map(|k| k.each_ref().map(|c| c.load(Relaxed)));
+            tracing::warn!(
+                "records audit (entries, slot not theirs, address uncovered, neither) by kind: shader {:?} placed {:?} unordered {:?} constant {:?} other {:?}",
+                n[0], n[1], n[2], n[3], n[4]
+            );
+        }
+    }
+
+    /// The records of the table at `table` that `group` reads (coasting's
+    /// `scan`): each view's canonical slot, made if it is not, and what it
+    /// shows brought up to date. A table read again in the list with
+    /// nothing changed is left as it is; so is a view already brought up to
+    /// date in this epoch of the list. A buffer the card reads in place
+    /// (word 3 `RECORD_BUFFER` without a slot: the shaders read it through
+    /// the regions' views) is only told when the shader writes it.
+    fn scan(&mut self, list: &HostList, c: &'static crate::records::Canon, group: &TableGroup, table: u64, compute: bool) {
+        use victory_shader::emit::{RECORD_BUFFER, RECORD_SLOTS};
+        let tested = TESTED_DEPTH.get();
+        let key = (table, std::ptr::from_ref(group) as usize, STORES.get(), tested.0);
+        let mut picked: Few<u32, 16> = Few::default();
+        for index in &group.indexed {
+            let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+            // The shader adds i32 byte offsets and shifts by 5.
+            let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+            if group.entry(k).is_none() {
+                picked.push(k);
+            }
+        }
+        let once = !group.has_uav && picked.is_empty();
+        if once
+            && let Some(&(epoch, depth)) = self.scanned.get(&key)
+            && epoch == list.epoch()
+        {
+            if depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            return;
+        }
+        self.rec_counts[0] += 1;
+        let mut read_depth = false;
+        let named = group.by_descriptor.iter().map(|&(k, entry)| (k, Some(group.entries[entry].kind)));
+        for (k, kind) in named.chain(picked.iter().map(|&k| (k, None))) {
+            let at = table + u64::from(k) * 32;
+            // SAFETY: a descriptor slot of the title's view heap (the plan's
+            // reach of the table, or an index the shader picks into it).
+            let words = unsafe { (at as *const [u32; 4]).read_volatile() };
+            if words[0] != crate::descriptor::VIEW_TAG {
+                continue;
+            }
+            // A buffer read and written by address whose bytes got a copy of
+            // ours since it was described is moved to its canonical slot (the
+            // card's writes in place would not reach the copy others read).
+            let words = if words[3] & RECORD_BUFFER != 0 && words[3] & RECORD_SLOTS == 0 {
+                crate::records::recheck_covered(c, at, &words)
+            } else {
+                words
+            };
+            if words[3] & RECORD_BUFFER != 0 && words[3] & RECORD_SLOTS == 0 {
+                let written = match kind {
+                    Some(kind) => kind == ResourceType::Uav,
+                    None => crate::descriptor::view(at).and_then(|view| view_kind(&view)) == Some(ResourceType::Uav),
+                };
+                if written && let Some(view) = crate::descriptor::view(at) {
+                    readable(list, ResourceType::Uav, &view);
+                }
+                continue;
+            }
+            let slot = c.resolve(at, &words);
+            if slot == 0 {
+                continue;
+            }
+            let Some(kind) = kind.or_else(|| crate::descriptor::view(at).and_then(|view| view_kind(&view))) else {
+                continue;
+            };
+            c.touch(slot);
+            let record = u64::from(words[2]) << 32 | u64::from(words[1]);
+            let fresh = c.host.quick_key(slot) != record;
+            let known = self.ready.get(&record).copied();
+            if let Some((epoch, depth_tested, depth)) = known
+                && epoch == list.epoch()
+                && depth_tested == tested.0
+                && !fresh
+                && kind != ResourceType::Uav
+            {
+                read_depth |= depth;
+                continue;
+            }
+            self.rec_counts[1] += 1;
+            self.rec_counts[if fresh {
+                2
+            } else if kind == ResourceType::Uav {
+                3
+            } else if known.is_some() {
+                4
+            } else {
+                5
+            }] += 1;
+            // Told the texture pass first, then made as the title's tables are
+            // (`tables`): a texture made a moment ago is shown after the
+            // list whose upload it waits for (`mirror_after`), not left null.
+            if words[3] & RECORD_BUFFER == 0 {
+                c.host.texture_slot_tabled(slot, true);
+            } else {
+                c.host.slot_tabled(slot);
+            }
+            let view = if fresh { c.host.mirror_after(list, slot, c.handle(slot)) } else { crate::descriptor::view(at) };
+            let Some(view) = view else {
+                continue;
+            };
+            #[cfg(feature = "diagnostics")]
+            NOW_PIPELINE.with(|p| p.set(self.pipeline as usize));
+            TESTED_DEPTH.set((tested.0, false));
+            readable(list, kind, &view);
+            // A constant buffer the card does not read in place (word 3
+            // `RECORD_UNCOVERED`: its canonical slot is a raw view of our
+            // copy) is brought up to date as other buffers are, at
+            // submission: [`readable`] goes by a view's range, which a
+            // constant buffer view has none of. (Without records its bytes
+            // were copied for the list, `place_constant`/`defer_constants`.)
+            if let View::Constant(address, size) = view
+                && let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| !s.in_place())
+            {
+                shadow.refresh(list, address, u64::from(size));
+            }
+            let depth = TESTED_DEPTH.get().1;
+            read_depth |= depth;
+            self.ready.insert(record, (list.epoch(), tested.0, depth));
+        }
+        TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
+        if once {
+            self.scanned.insert(key, (list.epoch(), read_depth));
+        }
     }
 
     /// The descriptors a shader reads through tables. Tables holding a

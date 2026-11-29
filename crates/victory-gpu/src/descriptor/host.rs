@@ -1604,6 +1604,13 @@ fn view_kind(view: &View) -> u32 {
     }
 }
 
+/// The word the strides table keeps for a view: its element size and the
+/// integer kind the table says of it (0 for none). The records' row word
+/// (`crate::records`) carries the same.
+pub(crate) fn slot_word(view: &View) -> u32 {
+    view_stride(view).unwrap_or(0) | view_kind(view)
+}
+
 /// A buffer view's record count as the console's descriptor holds it, for
 /// shaders that read it (`victory_shader::emit::SLOT_COUNTS_AT`): its
 /// elements, of a raw view its bytes (a raw view's elements are dwords);
@@ -1645,7 +1652,7 @@ fn view_words(view: &View) -> Option<(&[u32; 10], bool)> {
 
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
-fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+pub(crate) fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -1926,6 +1933,16 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
+        // Records (`crate::records`) read the title's views through the canonical
+        // heap, which needs the uncapped heap with its raw twins, and constant
+        // buffers read raw (`constants_raw`: PORT_CBV).
+        if crate::records::wanted() {
+            if twins && victory_shader::emit::constants_raw() {
+                victory_shader::emit::set_records(views - 1 - victory_shader::emit::RECORDS_RESERVED);
+            } else {
+                tracing::error!(twins, constants_raw = victory_shader::emit::constants_raw(), "records: the host's view heaps or constant buffers do not allow them; views are read the old way");
+            }
+        }
     });
 }
 
@@ -2014,7 +2031,9 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        // Records: the reserved slots sit just below the null slot, past the dynamic ones.
+        let reserved = if victory_shader::emit::records() != 0 { victory_shader::emit::RECORDS_RESERVED } else { 0 };
+        let extra = if sampler { 0 } else { dynamic_slots(count, null).saturating_sub(reserved) };
         let (heap, count, size) = if sampler {
             let fitted = count.min(SAMPLERS - 1);
             match make(SAMPLERS) {
@@ -2275,7 +2294,7 @@ impl HostHeap {
             && index >= self.count
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            let word = view.and_then(view_stride).unwrap_or(0) | view.map_or(0, view_kind);
+            let word = view.map_or(0, slot_word);
             // SAFETY: inside the mapping; the slot is this caller's until
             // its flight has landed.
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
@@ -2756,8 +2775,10 @@ impl HostHeap {
 
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
-    /// reads the table's dynamic slots).
-    pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+    /// reads the table's dynamic slots). Returns the view the record names, as
+    /// `mirror` does. The title's table reads and the records' scan both come
+    /// here, so a canonical slot is shown as a title slot is.
+    pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) -> Option<View> {
         if show_after()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
@@ -2767,9 +2788,10 @@ impl HostHeap {
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            self.texture_slot_show_after(list, index, handle);
+            return super::view(handle);
         }
-        self.mirror(index, handle, true);
+        self.mirror(index, handle, true)
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
@@ -3361,7 +3383,6 @@ impl HostHeap {
     }
 
     /// What slot `index` views.
-    #[cfg(any(test, feature = "diagnostics"))]
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -3861,15 +3882,26 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // Records: a texture whose host copy is not made yet waits for it, as a
+            // title slot does at its record write (`later`). The canonical slots are
+            // looked at by draws only, and nothing else would make them once their
+            // first look found no copy; `make_waiting` makes the slot when it is there.
+            if kept.is_none() && !later && crate::records::on() && let Some(texture) = waiting_copy(&view) {
+                super::wait_for(texture, handle);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
+            let unmade = crate::records::on() && !later && kept.is_none() && view_elements(&view).is_some() && crate::records::unmade(&view);
+            if unmade {
+                self.made.set(index, 0);
+            }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten().as_ref());
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, if later || unmade { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -3888,6 +3920,130 @@ impl HostHeap {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Puts slot `index` to rest: null, and no record of it made any more.
+    /// Records (`crate::records`) call it for a canonical slot nothing names.
+    pub(crate) fn rest(&self, index: u32) {
+        if index >= self.count || self.sampler {
+            return;
+        }
+        let _made = self.made.lock(index);
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        self.make_null(index);
+        let _ = self.note_buffer(index, None, false);
+    }
+
+    /// Whether slot `index` is null: put to rest, or never made.
+    pub(crate) fn rests(&self, index: u32) -> bool {
+        self.made.get(index).unwrap_or(0) == 0 && !self.queued.may(index)
+    }
+
+    /// Records: a title slot names the texture view the record at `handle` (a
+    /// canonical slot's) holds. The slot goes to the texture pass's queue, and
+    /// waits for its texture's host copy, as [`HostHeap::mirror`] not for a draw
+    /// does for a title slot; but it is not made null: a canonical slot may show
+    /// the neutral texture or an old view while its new one's upload runs.
+    pub(crate) fn texture_slot_told(&self, index: u32, handle: u64) {
+        if index >= self.count || self.sampler {
+            return;
+        }
+        let key = record_key(handle);
+        let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
+            return;
+        };
+        let stale = {
+            let _made = self.made.lock(index);
+            if self.made.get(index).unwrap_or(0) == key {
+                return;
+            }
+            let stale = self.note_buffer(index, Some(&view), false);
+            if let Some(texture) = waiting_copy(&view) {
+                super::wait_for(texture, handle);
+            }
+            stale
+        };
+        self.unmake_stale(index, stale);
+    }
+
+    /// The record key slot `index` is made from and stays so (0: not), read
+    /// without the lock.
+    pub(crate) fn quick_key(&self, index: u32) -> u64 {
+        self.quick.get(index as usize).map_or(0, |key| key.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Shows, in slot `to`, the view slot `from` shows while the new view of
+    /// `to` waits: a texture's old view stands in for the new one (kept by
+    /// `keep_shown`). Whether it did.
+    pub(crate) fn stand_in(&self, to: u32, from: u32) -> bool {
+        if to >= self.count || from >= self.count || self.sampler {
+            return false;
+        }
+        let shown = self.made.get(from).unwrap_or(0);
+        if shown == 0 || self.made.get(to).unwrap_or(0) != 0 {
+            return false;
+        }
+        let Some(key) = self.cell_key(to) else {
+            return false;
+        };
+        let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
+        let (Some(old), Some(new)) = (view(shown), view(key)) else {
+            return false;
+        };
+        let kin = kin(&old, &new);
+        if !is_texture_view(&old) || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown())) {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        let _made = self.made.lock(to);
+        if self.made.get(to).unwrap_or(0) != 0 {
+            return false;
+        }
+        if self.stand_in_remake() {
+            // The old view is made anew in this thread's staging descriptor and
+            // put in place, as `make_at` does: a copy out of this shader-visible
+            // heap is not one D3D12 allows, and vkd3d-proton's copy for 64-byte
+            // descriptors faults on such a source.
+            if make_twinned(&old, self.at(to), None).is_none() {
+                return false;
+            }
+            self.put(to);
+        } else {
+            // SAFETY: both slots are of this heap; the source is a descriptor the
+            // heap holds, copied to another of its slots.
+            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), self.cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        }
+        self.made.set(to, shown);
+        self.keep(to, self.kept_in(from).as_ref());
+        true
+    }
+
+    /// Whether [`HostHeap::stand_in`] makes the old view anew rather than
+    /// copying it out of this shader-visible heap (`VICTORY_STAND_IN_REMAKE`;
+    /// unset: when the host's view descriptors are 64 bytes, the layout whose
+    /// copy routine in vkd3d-proton faults on a shader-visible source; `=1`
+    /// always, `=0` never).
+    fn stand_in_remake(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let asked = std::env::var("VICTORY_STAND_IN_REMAKE").ok();
+            let on = match asked.as_deref().map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.step == 64,
+            };
+            tracing::info!(on, descriptor_bytes = self.step, asked = asked.as_deref().unwrap_or("unset"), "stand-ins made anew rather than copied out of the shader-visible heap (VICTORY_STAND_IN_REMAKE)");
+            on
+        })
+    }
+
+    /// The record key canonical slot `index` holds, if any (`crate::records`).
+    fn cell_key(&self, index: u32) -> Option<u64> {
+        let c = crate::records::canon()?;
+        Some(record_key(c.handle(index))).filter(|&key| key != 0)
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -4513,6 +4669,9 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
+    if !shadow.in_place() {
+        crate::records::apart(address, len, desc.Format.0 as u32, false);
+    }
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -4644,6 +4803,9 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    if !shadow.in_place() {
+        crate::records::apart(address, len, desc.Format.0 as u32, true);
+    }
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -5554,6 +5716,19 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+/// The host texture a view of a texture waits for the copy of (`wait_for`): the
+/// texture a shader view names, or the one a placed view is of (`placed_texture`).
+/// `None` if it has its copy, or it is no texture.
+fn waiting_copy(view: &View) -> Option<usize> {
+    match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => match placed_texture(view)? {
+            View::Shader(texture, _) => crate::resource::host_waits(texture as crate::object::This).then_some(texture),
+            _ => None,
+        },
+        _ => view.waiting_texture(),
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host

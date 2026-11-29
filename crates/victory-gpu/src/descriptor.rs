@@ -63,6 +63,19 @@ pub(crate) struct Heap {
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Records (`crate::records`): the memory the card reads this heap's records
+    /// from (`records_memory`). A heap that has one has no host heap of its own,
+    /// and `crate::records` tells its records; the other heaps take the path
+    /// without records.
+    #[cfg(windows)]
+    records: Option<crate::records_memory::TitleHeapMemory>,
+    /// Records: the canonical slot each slot of this heap was last told to hold
+    /// (0: none). Empty unless the heap has records.
+    #[cfg(windows)]
+    pub(crate) named: Box<[std::sync::atomic::AtomicU32]>,
+    /// Records: where the next required round's audit of this heap starts.
+    #[cfg(windows)]
+    pub(crate) audited: std::sync::atomic::AtomicU32,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -86,6 +99,11 @@ impl Heap {
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
+            return None;
+        }
+        // A title view heap whose records the card reads has no host heap of its
+        // own: the canonical one is bound for its draws (`crate::records`).
+        if self.records.is_some() {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,6 +169,12 @@ fn mirror(handle: u64) {
     };
     // Renderer port #2: its record is looked at again with the title's own.
     crate::port_descriptors::mark(handle);
+    if heap.records.is_some() {
+        if !crate::port_descriptors::adopted(heap.start) {
+            crate::records::told(heap, index, handle);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -254,7 +278,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                let _ = std::panic::catch_unwind(|| sync_heap_round(asked));
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -371,9 +395,19 @@ impl Drop for SyncedHeaps {
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    sync_heap_round(true);
+}
+
+/// [`sync_heaps`]; `required`: a submission waits for this round (the thread's
+/// early rounds are not required).
+#[cfg(windows)]
+fn sync_heap_round(required: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
+    }
+    if crate::records::on() {
+        crate::records::round(required);
     }
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -749,6 +783,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
+    crate::records::line(frames);
     let [twins, moved, lost, exact] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if exact > 0 {
         tracing::info!(exact, "raw twins made from their own dword, not on 16 bytes (VICTORY_TWIN_EXACT=0: null views), since the last line");
@@ -925,9 +960,14 @@ pub(crate) fn constant_slot(
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
-        crate::port_descriptors::let_go(self.start);
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(_, _, h)| h != at);
+            crate::port_descriptors::let_go(self.start);
+        }
+        // Out of the list, no round or mirror finds this heap's cells any more:
+        // they are given back outside the lock.
+        crate::records::release_heap(&self.named);
     }
 }
 
@@ -1180,7 +1220,7 @@ fn payload(i: u32, generation: u32) -> u64 {
 /// size of 16 KiB or more that is no multiple of 256 or reaches 4 MiB (the
 /// size has 15 bits: bytes below 16 KiB, else units of 256 bytes). Such a
 /// view is a table entry.
-fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
+pub(crate) fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     if address >> CONSTANT_ADDRESS_BITS != 0 {
         return None;
     }
@@ -1232,6 +1272,13 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        #[cfg(windows)]
+        if crate::records::on() {
+            let [i, generation] = placed_words(at, 0);
+            if let Some(view) = self.placed_of(i, generation) {
+                crate::records::shape_made(at, &view);
+            }
+        }
         Some(at)
     }
 
@@ -1272,6 +1319,8 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
+                #[cfg(windows)]
+                crate::records::entry_made(i, Some(&view));
                 self.index.insert(view, i);
                 i
             }
@@ -1287,6 +1336,10 @@ fn words_for(view: View) -> [u32; 2] {
     if inline() {
         match &view {
             View::Constant(address, size) => {
+                // Records: a size of 16 KiB or more is named in whole 256-byte
+                // units (`constant_words`), so it is named rounded up to them.
+                #[cfg(windows)]
+                let size = &if *size >= 1 << 14 && crate::records::on() { size.next_multiple_of(256).min(((1 << 14) - 1) << 8) } else { *size };
                 if let Some(words) = constant_words(*address, *size) {
                     NAMED_WHOLE[0].fetch_add(1, Relaxed);
                     return words;
@@ -1464,6 +1517,10 @@ pub(crate) fn make_waiting() {
             };
             let same = match view(handle) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+                // A placed view is of the texture `placed_texture` names (records).
+                Some(placed @ View::Placed(..)) => {
+                    matches!(host::placed_texture(&placed), Some(View::Shader(r, _)) if r == resource)
+                }
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
@@ -1477,11 +1534,107 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(windows)]
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) && crate::records::on() {
+        let [i, generation] = words_for(view.clone());
+        let words = [VIEW_TAG, i, generation, crate::records::describe(&view, i, generation)];
+        put_record(handle, words);
+        mirror(handle);
+        return;
+    }
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    // SAFETY: the handle is a descriptor slot, at least 12 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Writes the 16-byte record `words` at `handle`: the view's tag, its two
+/// words, and word 3 (records on).
+#[cfg(windows)]
+fn put_record(handle: u64, words: [u32; 4]) {
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
+}
+
+/// Writes word 3 of the record at `handle`: the canonical slot it names, and
+/// its flags.
+#[cfg(windows)]
+pub(crate) fn put_record_view(handle: u64, word: u32) {
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { ((handle + 12) as *mut u32).write_unaligned(word) };
+}
+
+/// The canonical heap (`crate::records`): `count` view records of memory of
+/// ours, which no title descriptor names. Registered with the shader-visible
+/// heaps, where `lent_heap` and `with_view_heap` find its host heap.
+#[cfg(windows)]
+pub(crate) fn canon_heap(count: u32) -> Option<Box<Heap>> {
+    let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 };
+    let size = u64::from(count) * 32;
+    let memory = Memory::zeroed(size, 64).ok()?;
+    let start = memory.address();
+    let heap = Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        desc,
+        start,
+        memory: Some(memory),
+        host: std::sync::OnceLock::new(),
+        pending: Default::default(),
+        written: None,
+        records: None,
+        named: Box::default(),
+        audited: Default::default(),
+    });
+    let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+    SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner()).push((start, start + size, at));
+    Some(heap)
+}
+
+/// Calls `each` with every title view heap that has records: the ones
+/// `crate::records` tells.
+#[cfg(windows)]
+pub(crate) fn title_view_heaps(mut each: impl FnMut(&Heap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped), and this list is read under its lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.records.is_some() {
+            each(heap);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Heap {
+    /// The number of descriptors in the heap.
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+}
+
+/// The memory a title view heap of `size` bytes is read for its records from
+/// (`records_memory`): the title's own memory at `address` when `placed`, else
+/// memory of ours. Only with records on; `None` leaves the heap without records
+/// (`records_memory::heap_view` names none), so its draws take the path without.
+#[cfg(windows)]
+fn heap_records(placed: bool, address: u64, size: u64) -> Option<crate::records_memory::TitleHeapMemory> {
+    if !crate::records::wanted() {
+        return None;
+    }
+    // The host decides whether records can be on before the first title view heap
+    // takes them. The canonical heap is made here too, not from a mirror, which
+    // holds the shader-visible heaps locked.
+    host::probe_view_limit();
+    crate::records::heap();
+    if !crate::records::on() {
+        return None;
+    }
+    if placed {
+        crate::records_memory::title_heap_placed(address, size)
+    } else {
+        crate::records_memory::title_heap_memory(size)
+    }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -1495,6 +1648,8 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    #[cfg(windows)]
+    let mut gone = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1502,6 +1657,10 @@ pub(crate) fn forget(resource: usize) {
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
+        #[cfg(windows)]
+        gone.push((i, generation));
+        #[cfg(windows)]
+        crate::records::entry_made(i, None);
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
@@ -1509,11 +1668,16 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    drop(views);
+    #[cfg(windows)]
+    for (i, generation) in gone {
+        crate::records::forgotten(i, generation);
+    }
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = views_read();
@@ -1751,18 +1915,30 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
+    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    // A title view heap the card reads records from is in memory the card can
+    // read: its own placed memory, or memory of ours that `records_memory` imports.
+    #[cfg(windows)]
+    let records = if visible && desc.kind == VIEWS_KIND { heap_records(placed, placement.address, size) } else { None };
+    #[cfg(windows)]
+    let imported = records.as_ref().filter(|_| !placed).map(|own| own.start);
+    #[cfg(not(windows))]
+    let imported: Option<u64> = None;
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
         }
         (placement.address, None)
+    } else if let Some(at) = imported {
+        (at, None)
     } else {
         match Memory::zeroed(size, 64) {
             Ok(memory) => (memory.address(), Some(memory)),
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    #[cfg(windows)]
+    let has_records = records.is_some();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1773,9 +1949,19 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
+        written: (placed && visible && !has_records)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        records,
+        #[cfg(windows)]
+        named: if has_records {
+            (0..desc.count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
+        } else {
+            Box::default()
+        },
+        #[cfg(windows)]
+        audited: Default::default(),
     });
     // Renderer port #2: the title's own stores tell this heap's slots.
     #[cfg(windows)]
