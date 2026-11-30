@@ -224,6 +224,7 @@ fn run_cases_on(
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
+    let mut no_wave32 = false;
     for &(label, warp) in devices {
         let host = match Host::new(warp) {
             Ok(host) => host,
@@ -232,9 +233,16 @@ fn run_cases_on(
                 continue;
             }
         };
-        let (root, pso) = host
-            .compute_pipeline(shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(p) => p,
+            // A 64-lane-only host refuses a pipeline that declares WaveSize(32).
+            Err(e) if !host.runs_wave32() => {
+                eprintln!("{label}: no 32-lane waves, compute_pipeline skipped ({e})");
+                no_wave32 = true;
+                continue;
+            }
+            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
         for (i, &inputs) in cases.iter().enumerate() {
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
@@ -260,6 +268,10 @@ fn run_cases_on(
         }
         ran += 1;
     }
+    if ran == 0 && no_wave32 {
+        // The pipeline needs 32-lane waves, which this host does not run.
+        return;
+    }
     if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
         // A case for the hardware adapter alone, on a machine without one.
         eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
@@ -272,7 +284,7 @@ fn run_cases_on(
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [
-            0xBE90_0000 | opcode << 8,   // s_quadmask s16, s0 (pairs for b64)
+            0xBE90_0000 | opcode << 8, // s_quadmask s16, s0 (pairs for b64)
             sop2(0x0a, 18, 129, 128),  // s_cselect_b32 s18, 1, 0
             sop2(0x1e, 18, 18, 144),   // s_lshl_b32 s18, s18, 16
             sop2(0x10, 16, 16, 18),    // s_or_b32 s16, s16, s18
@@ -308,12 +320,12 @@ fn is_f16_nan(bits: u16) -> bool {
 #[test]
 fn a_branch_to_fallthrough_keeps_both_values_at_a_join() {
     let shader = build_valu_cs(&[
-        0xBF06_0100,            // s_cmp_eq_u32 s0, s1
-        0xBF85_0002,            // s_cbranch_scc1 -> the s2 = 1 path
-        s_mov_b32(2, 128),      // s2 = 0
-        0xBF82_0002,            // s_branch -> the join
-        s_mov_b32(2, 129),      // s2 = 1
-        0xBF85_0000,            // s_cbranch_scc1 -> the following instruction
+        0xBF06_0100,             // s_cmp_eq_u32 s0, s1
+        0xBF85_0002,             // s_cbranch_scc1 -> the s2 = 1 path
+        s_mov_b32(2, 128),       // s2 = 0
+        0xBF82_0002,             // s_branch -> the join
+        s_mov_b32(2, 129),       // s2 = 1
+        0xBF85_0000,             // s_cbranch_scc1 -> the following instruction
         vop1(0x001, 0, sgpr(2)), // join: v0 = s2
     ]);
     run_cases(
@@ -428,7 +440,9 @@ fn normalized_codes(bits: u32) -> Vec<u32> {
     if bits <= 10 {
         return (0..1 << bits).collect();
     }
-    let edges = [1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE];
+    let edges = [
+        1, 2, 3, 255, 256, 257, 261, 265, 269, 511, 512, 1000, 0x7FFF, 0x8000, 0x8001, 0xFFFE,
+    ];
     (0..=0xFFFF).step_by(257).chain(edges).collect()
 }
 
@@ -442,9 +456,19 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
     let x = 0;
     // (format, bits, signed): 8_UNORM, 16_UNORM, 8_SNORM, 16_SNORM,
     // 2_10_10_10_UNORM and _SNORM.
-    for (format, bits, signed) in [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true)] {
+    for (format, bits, signed) in [
+        (1u8, 8u32, false),
+        (7, 16, false),
+        (2, 8, true),
+        (8, 16, true),
+        (50, 10, false),
+        (51, 10, true),
+    ] {
         let shader = tbuffer_load_of_v1(x, format);
-        let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
+        let cases: Vec<[u32; 4]> = normalized_codes(bits)
+            .iter()
+            .map(|&a| [a, 0, 0, 0])
+            .collect();
         run_cases(&shader, &cases, |backend, _, [a, ..], got| {
             let want = if signed {
                 let top = (1i32 << (bits - 1)) - 1;
@@ -454,7 +478,10 @@ fn normalized_buffer_formats_load_correctly_rounded_quotients() {
                 (a as f32 / ((1u32 << bits) - 1) as f32).to_bits()
             };
             let sign = if signed { "signed" } else { "unsigned" };
-            assert_eq!(got, want, "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}");
+            assert_eq!(
+                got, want,
+                "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}"
+            );
         });
     }
 }
@@ -474,7 +501,10 @@ fn normalized_codes_truncate_back_to_themselves() {
         body.extend([0x07 << 25 | 0xFF, scale]);
         body.push(vop1(0x07, 0, vgpr(0)));
         let shader = build_valu_cs(&body);
-        let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
+        let cases: Vec<[u32; 4]> = normalized_codes(bits)
+            .iter()
+            .map(|&a| [a, 0, 0, 0])
+            .collect();
         run_cases(&shader, &cases, |backend, _, [a, ..], got| {
             assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
         });
@@ -553,11 +583,17 @@ fn v_cvt_f32_f64_rounds_to_nearest_even() {
     run_cases(&shader, &inputs, |backend, i, _, got| {
         let x = values[i];
         if x.is_nan() {
-            assert!(f32::from_bits(got).is_nan(), "{backend}: cvt({x}) = {got:#010x}, want NaN");
+            assert!(
+                f32::from_bits(got).is_nan(),
+                "{backend}: cvt({x}) = {got:#010x}, want NaN"
+            );
             return;
         }
         let want = cvt_f32_f64_reference(x);
-        assert_eq!(got, want, "{backend}: cvt({x:e}) = {got:#010x}, want {want:#010x}");
+        assert_eq!(
+            got, want,
+            "{backend}: cvt({x:e}) = {got:#010x}, want {want:#010x}"
+        );
     });
 }
 
@@ -594,14 +630,19 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
             let inputs: Vec<[u32; 4]> = selectors.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
             // Cross-lane code declares WaveSize(32), which WARP's pipeline
             // creation refuses: hardware only.
-            run_cases_on(&shader, &inputs, &[("hardware", false)], |backend, i, inp, got| {
-                let want = permlane_source(u32::from(read), inp[0], inp[1], cross);
-                assert_eq!(
-                    got, want,
-                    "{backend}: op {op:#x} selectors {:08x?}, lane {read}",
-                    selectors[i]
-                );
-            });
+            run_cases_on(
+                &shader,
+                &inputs,
+                &[("hardware", false)],
+                |backend, i, inp, got| {
+                    let want = permlane_source(u32::from(read), inp[0], inp[1], cross);
+                    assert_eq!(
+                        got, want,
+                        "{backend}: op {op:#x} selectors {:08x?}, lane {read}",
+                        selectors[i]
+                    );
+                },
+            );
         }
     }
 }
@@ -852,12 +893,19 @@ fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
 
     let mut cases: Vec<u32> = (0..16).collect();
     // Bits above the low nibble are ignored.
-    cases.extend([0xABCD_EF05, 0xFFFF_FFF8, 0x1234_5670, 0x8000_000F, 0x0000_00F7]);
+    cases.extend([
+        0xABCD_EF05,
+        0xFFFF_FFF8,
+        0x1234_5670,
+        0x8000_000F,
+        0x0000_00F7,
+    ]);
     let inputs: Vec<[u32; 4]> = cases.iter().map(|&x| [x, 0, 0, 0]).collect();
     run_cases(&shader, &inputs, |backend, i, inp, got| {
         let want = nibble(cases[i]).to_bits();
         assert_eq!(
-            got, want,
+            got,
+            want,
             "{backend}: v_cvt_off_f32_i4({:#010x}) = {got:#010x} ({:?}), want {want:#010x}",
             inp[0],
             f32::from_bits(got),
@@ -1155,6 +1203,66 @@ fn v_cvt_u16_and_i16_f16_saturate() {
     }
 }
 
+/// `v_cvt_pk_u16_u32` / `v_cvt_pk_i16_i32` as Mesa's NIR defines `pack_uint_2x16` /
+/// `pack_sint_2x16`, which ACO selects them for: each source saturated to 16 bits, src0 into the
+/// low half, src1 into the high half.
+fn cvt_pk16_reference(a: u32, b: u32, signed: bool) -> u32 {
+    let half = |x: u32| {
+        if signed {
+            (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF
+        } else {
+            x.min(0xFFFF)
+        }
+    };
+    half(a) | half(b) << 16
+}
+
+#[test]
+fn v_cvt_pk_u16_u32_and_i16_i32_saturate_each_half() {
+    // The edges of both ranges, one past them, the ends of 32 bits, and values whose low 16
+    // bits alone would read as in range (a truncation would pass them).
+    let values = [
+        0u32,
+        1,
+        0x7FFE,
+        0x7FFF,
+        0x8000,
+        0xFFFE,
+        0xFFFF,
+        0x1_0000,
+        0x1_0001,
+        0x1_2345,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFFFF_7FFF,
+        0xFFFF_8000,
+        0xFFFF_8001,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+        0xDEAD_BEEF,
+    ];
+    let mut inputs = Vec::new();
+    for &a in &values {
+        for &b in &values {
+            inputs.push([a, b, 0, 0]);
+        }
+    }
+    for (op, signed, what) in [
+        (0x36Au16, false, "v_cvt_pk_u16_u32"),
+        (0x36B, true, "v_cvt_pk_i16_i32"),
+    ] {
+        // v_cvt_pk_*16_*32 v0, v1, v2 (VOP3); the root constants are in v1..v4.
+        let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), 0));
+        run_cases(&shader, &inputs, |backend, _, [a, b, ..], got| {
+            let want = cvt_pk16_reference(a, b, signed);
+            assert_eq!(
+                got, want,
+                "{backend}: {what}({a:#x}, {b:#x}) = {got:#010x}, want {want:#010x}"
+            );
+        });
+    }
+}
+
 #[test]
 fn v_cvt_f16_u16_and_i16_widen_the_integer_first() {
     // v_mov_b32 v0, 0; v_cvt_f16_u16 / v_cvt_f16_i16 v0, v1 (VOP1 0x050 / 0x051).
@@ -1198,25 +1306,92 @@ fn v_cvt_f16_u16_and_i16_widen_the_integer_first() {
 fn v_fmac_f32_takes_the_accumulator_modifiers() {
     // ([a, b, acc], with neg[2], with abs[2])
     const ROWS: [([u32; 3], u32, u32); 16] = [
-        ([0x3F80_0000, 0x4000_0000, 0x3F80_0000], 0x3F80_0000, 0x4040_0000),
-        ([0x3F80_0000, 0x4000_0000, 0xBF80_0000], 0x4040_0000, 0x4040_0000),
-        ([0x4000_0000, 0x4040_0000, 0xC0C0_0000], 0x4140_0000, 0x4140_0000),
-        ([0x4000_0000, 0xC040_0000, 0xC0C0_0000], 0x0000_0000, 0x0000_0000),
-        ([0x0000_0000, 0xBF80_0000, 0x0000_0000], 0x8000_0000, 0x0000_0000),
-        ([0x0000_0000, 0xBF80_0000, 0x8000_0000], 0x0000_0000, 0x0000_0000),
-        ([0x3F80_0000, 0x3F80_0000, 0x7F80_0000], 0xFF80_0000, 0x7F80_0000),
-        ([0x3F80_0000, 0x3F80_0000, 0xFF80_0000], 0x7F80_0000, 0x7F80_0000),
-        ([0x7F80_0000, 0x3F80_0000, 0xFF80_0000], 0x7F80_0000, 0x7F80_0000),
-        ([0x3F80_0000, 0x3F80_0000, 0x7FC0_0001], 0xFFC0_0001, 0x7FC0_0001),
-        ([0x3F80_0000, 0x3F80_0000, 0xFFA0_0000], 0x7FA0_0000, 0x7FA0_0000),
-        ([0x3F80_0000, 0x3F80_0000, 0x0000_0001], 0x3F80_0000, 0x3F80_0000),
-        ([0x0080_0000, 0x3F80_0000, 0x8080_0001], 0x0100_0000, 0x0100_0000),
-        ([0x4040_0000, 0x3EAA_AAAB, 0xBF80_0000], 0x4000_0000, 0x4000_0000),
-        ([0x7F7F_FFFF, 0x4000_0000, 0xFF7F_FFFF], 0x7F80_0000, 0x7F80_0000),
-        ([0xBF80_0000, 0x4000_0000, 0x4000_0000], 0xC080_0000, 0x0000_0000),
+        (
+            [0x3F80_0000, 0x4000_0000, 0x3F80_0000],
+            0x3F80_0000,
+            0x4040_0000,
+        ),
+        (
+            [0x3F80_0000, 0x4000_0000, 0xBF80_0000],
+            0x4040_0000,
+            0x4040_0000,
+        ),
+        (
+            [0x4000_0000, 0x4040_0000, 0xC0C0_0000],
+            0x4140_0000,
+            0x4140_0000,
+        ),
+        (
+            [0x4000_0000, 0xC040_0000, 0xC0C0_0000],
+            0x0000_0000,
+            0x0000_0000,
+        ),
+        (
+            [0x0000_0000, 0xBF80_0000, 0x0000_0000],
+            0x8000_0000,
+            0x0000_0000,
+        ),
+        (
+            [0x0000_0000, 0xBF80_0000, 0x8000_0000],
+            0x0000_0000,
+            0x0000_0000,
+        ),
+        (
+            [0x3F80_0000, 0x3F80_0000, 0x7F80_0000],
+            0xFF80_0000,
+            0x7F80_0000,
+        ),
+        (
+            [0x3F80_0000, 0x3F80_0000, 0xFF80_0000],
+            0x7F80_0000,
+            0x7F80_0000,
+        ),
+        (
+            [0x7F80_0000, 0x3F80_0000, 0xFF80_0000],
+            0x7F80_0000,
+            0x7F80_0000,
+        ),
+        (
+            [0x3F80_0000, 0x3F80_0000, 0x7FC0_0001],
+            0xFFC0_0001,
+            0x7FC0_0001,
+        ),
+        (
+            [0x3F80_0000, 0x3F80_0000, 0xFFA0_0000],
+            0x7FA0_0000,
+            0x7FA0_0000,
+        ),
+        (
+            [0x3F80_0000, 0x3F80_0000, 0x0000_0001],
+            0x3F80_0000,
+            0x3F80_0000,
+        ),
+        (
+            [0x0080_0000, 0x3F80_0000, 0x8080_0001],
+            0x0100_0000,
+            0x0100_0000,
+        ),
+        (
+            [0x4040_0000, 0x3EAA_AAAB, 0xBF80_0000],
+            0x4000_0000,
+            0x4000_0000,
+        ),
+        (
+            [0x7F7F_FFFF, 0x4000_0000, 0xFF7F_FFFF],
+            0x7F80_0000,
+            0x7F80_0000,
+        ),
+        (
+            [0xBF80_0000, 0x4000_0000, 0x4000_0000],
+            0xC080_0000,
+            0x0000_0000,
+        ),
     ];
     let nan = |x: u32| x & 0x7FFF_FFFF > 0x7F80_0000;
-    let cases: Vec<[u32; 4]> = ROWS.iter().map(|&([a, b, acc], _, _)| [a, b, acc, 0]).collect();
+    let cases: Vec<[u32; 4]> = ROWS
+        .iter()
+        .map(|&([a, b, acc], _, _)| [a, b, acc, 0])
+        .collect();
     for (label, abs, neg) in [("neg[2]", 0, 4), ("abs[2]", 4, 0)] {
         // v_mov_b32 v5, v3; v_fmac_f32 v5, v1, v2 (VOP3, the modifier on src2); v_mov_b32 v0, v5
         let mut body = vec![vop1(0x001, 5, vgpr(3))];
@@ -1616,7 +1791,9 @@ fn scalar_64_bit_operations_match_the_rdna2_definitions() {
         ("s_not_b64", sop1(0x08, 6, 0), |a, _| !a),
         ("s_brev_b64", sop1(0x0c, 6, 0), |a, _| a.reverse_bits()),
         // Counts and finds: one dword in s6 (-1 for none), the high one unused.
-        ("s_bcnt1_i32_b64", sop1(0x10, 6, 0), |a, _| u64::from(a.count_ones())),
+        ("s_bcnt1_i32_b64", sop1(0x10, 6, 0), |a, _| {
+            u64::from(a.count_ones())
+        }),
         ("s_ff1_i32_b64", sop1(0x14, 6, 0), |a, _| {
             if a == 0 {
                 0xffff_ffff
@@ -1738,7 +1915,10 @@ fn cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
         (0x7BFF, 65504),  // 65504.0 (max finite f16) -> 65504
         (0x7C00, 0xFFFF), // +inf -> 65535 (saturated)
     ];
-    let u16_in: Vec<[u32; 4]> = u16_cases.iter().map(|&(x, _)| [u32::from(x), 0, 0, 0]).collect();
+    let u16_in: Vec<[u32; 4]> = u16_cases
+        .iter()
+        .map(|&(x, _)| [u32::from(x), 0, 0, 0])
+        .collect();
     run_cases(&cvt_u16, &u16_in, |backend, i, inp, got| {
         let want = u16_cases[i].1;
         assert_eq!(
@@ -1756,15 +1936,18 @@ fn cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
     );
 
     let i16_cases: &[(u16, u16)] = &[
-        (0xFC00, 0x8000),       // -inf -> -32768
-        (0xF8E2, 0x8000),       // -40000.0 -> -32768 (saturated, not wrapped)
+        (0xFC00, 0x8000),           // -inf -> -32768
+        (0xF8E2, 0x8000),           // -40000.0 -> -32768 (saturated, not wrapped)
         (0xD7BC, (-123i16) as u16), // -123.75 -> -123
-        (0x7E00, 0),            // NaN -> 0
-        (0x57BC, 123),          // 123.75 -> 123
-        (0x78E2, 0x7FFF),       // +40000.0 -> 32767 (saturated, not wrapped)
-        (0x7C00, 0x7FFF),       // +inf -> 32767
+        (0x7E00, 0),                // NaN -> 0
+        (0x57BC, 123),              // 123.75 -> 123
+        (0x78E2, 0x7FFF),           // +40000.0 -> 32767 (saturated, not wrapped)
+        (0x7C00, 0x7FFF),           // +inf -> 32767
     ];
-    let i16_in: Vec<[u32; 4]> = i16_cases.iter().map(|&(x, _)| [u32::from(x), 0, 0, 0]).collect();
+    let i16_in: Vec<[u32; 4]> = i16_cases
+        .iter()
+        .map(|&(x, _)| [u32::from(x), 0, 0, 0])
+        .collect();
     run_cases(&cvt_i16, &i16_in, |backend, i, inp, got| {
         let want = i16_cases[i].1;
         assert_eq!(
@@ -2146,7 +2329,11 @@ fn v_cmp_class_f64_matches_rdna2() {
         })
         .collect();
     run_cases(&shader, &cases, |backend, i, [lo, hi, mask, _], got| {
-        assert_eq!(got, u32::from(i % 2 == 0), "{backend}: {hi:08x}{lo:08x}, mask {mask:#x}");
+        assert_eq!(
+            got,
+            u32::from(i % 2 == 0),
+            "{backend}: {hi:08x}{lo:08x}, mask {mask:#x}"
+        );
     });
 
     // abs and neg both apply to the source's sign bit, even for zero and NaNs.
@@ -2167,10 +2354,10 @@ fn v_cmp_class_f64_matches_rdna2() {
 fn v_cmp_class_f64_accepts_inline_sources_and_literals() {
     let select = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
     for (source, literal, class) in [
-        (129, None, 7),                  // inline 1 is a positive subnormal
-        (193, None, 1),                  // inline -1 sign-extends to a quiet NaN
-        (240, None, 8),                  // inline 0.5 is a positive normal
-        (255, Some(0xfff0_0000), 2),     // the literal supplies the high dword of -inf
+        (129, None, 7),              // inline 1 is a positive subnormal
+        (193, None, 1),              // inline -1 sign-extends to a quiet NaN
+        (240, None, 8),              // inline 0.5 is a positive normal
+        (255, Some(0xfff0_0000), 2), // the literal supplies the high dword of -inf
     ] {
         let mut body = vop3(0x0a8, 6, source, vgpr(3), 0x80).to_vec();
         body.extend(literal);
@@ -2178,7 +2365,11 @@ fn v_cmp_class_f64_accepts_inline_sources_and_literals() {
         let shader = build_valu_cs(&body);
         let cases = [[0, 0, 1 << class, 0], [0, 0, !(1 << class), 0]];
         run_cases(&shader, &cases, |backend, i, [_, _, mask, _], got| {
-            assert_eq!(got, u32::from(i == 0), "{backend}: source {source}, mask {mask:#x}");
+            assert_eq!(
+                got,
+                u32::from(i == 0),
+                "{backend}: source {source}, mask {mask:#x}"
+            );
         });
     }
 }
@@ -2186,11 +2377,11 @@ fn v_cmp_class_f64_accepts_inline_sources_and_literals() {
 #[test]
 fn v_cmpx_class_f64_updates_exec() {
     let shader = build_valu_cs(&[
-        s_mov_b32(6, 126),      // save exec_lo
-        vop1(0x001, 0, 0x80),   // v0 = 0
-        0x7d70_0701,           // v_cmpx_class_f64_e32 v[1:2], v3
-        vop1(0x001, 0, 0x81),   // v0 = 1 under the new EXEC
-        s_mov_b32(126, 6),      // restore exec_lo for the store
+        s_mov_b32(6, 126),    // save exec_lo
+        vop1(0x001, 0, 0x80), // v0 = 0
+        0x7d70_0701,          // v_cmpx_class_f64_e32 v[1:2], v3
+        vop1(0x001, 0, 0x81), // v0 = 1 under the new EXEC
+        s_mov_b32(126, 6),    // restore exec_lo for the store
     ]);
     let cases = [[1, 0, 1 << 7, 0], [1, 0, 1 << 6, 0]];
     run_cases(&shader, &cases, |backend, i, input, got| {
@@ -2261,7 +2452,8 @@ fn v_cvt_f32_f64_matches_ieee754() {
             );
         } else {
             assert_eq!(
-                got, want,
+                got,
+                want,
                 "{backend}: v_cvt_f32_f64({x} / {:#018x}) = {got:#010x}, want {want:#010x}",
                 x.to_bits(),
             );
@@ -2308,7 +2500,13 @@ fn legacy_multiply_adds_fuse_their_product_and_flush_their_sources() {
         // A zero factor's product is +0 whatever the other factor's sign: +0 + -0 is +0.
         [0, 0xbf80_0000, 0x8000_0000, 0],
     ];
-    let want = [0xa880_0000u32, 0x0000_0000, 0x3f80_0000, 0x3f80_0000, 0x0000_0000];
+    let want = [
+        0xa880_0000u32,
+        0x0000_0000,
+        0x3f80_0000,
+        0x3f80_0000,
+        0x0000_0000,
+    ];
     for (name, shader) in [("v_mad_legacy_f32", &mad), ("v_mac_legacy_f32", &mac)] {
         run_cases(shader, &cases, |backend, i, _, got| {
             if backend == "warp" && i == 0 {
@@ -2362,7 +2560,8 @@ fn v_cmp_f_and_t_64bit_match_rdna2() {
 fn whole_wave_f64_sum_and_cvt_f32_f64() {
     let s_or_saveexec_b32 =
         |sdst: u8, src0: u8| 0xBE80_0000 | (sdst as u32) << 16 | 0x3D << 8 | src0 as u32;
-    let v_mov_dpp8 = |vdst: u8, vsrc: u8, sel: u32| [vop1(0x001, vdst, 0xE9), vsrc as u32 | (sel << 8)];
+    let v_mov_dpp8 =
+        |vdst: u8, vsrc: u8, sel: u32| [vop1(0x001, vdst, 0xE9), vsrc as u32 | (sel << 8)];
     let v_mov_row_mirror = |vdst: u8, vsrc: u8| {
         [
             vop1(0x001, vdst, 0xFA),
@@ -2483,8 +2682,9 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(p) => p,
-            // WARP does not support fixed WaveSize(32) on SM 6.6.
-            Err(e) if warp => {
+            // WARP does not support fixed WaveSize(32) on SM 6.6, nor does a
+            // 64-lane-only host.
+            Err(e) if warp || !host.runs_wave32() => {
                 eprintln!("{label}: compute_pipeline skipped ({e})");
                 continue;
             }
@@ -2529,7 +2729,9 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 fn rdna_card() -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::*;
-    let Ok(host) = Host::new(false) else { return false };
+    let Ok(host) = Host::new(false) else {
+        return false;
+    };
     let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: plain queries.
     unsafe {
@@ -2571,15 +2773,46 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         ("min3", vop3(0x151, 0, a, b, c).to_vec(), true),
         ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), true),
         ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), true),
-        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), true),
+        (
+            "med3 1 -1",
+            vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(),
+            true,
+        ),
         ("fract", vec![vop1(0x020, 0, a)], true),
         ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
-        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false),
-        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false),
-        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), false),
-        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), false),
+        (
+            "mul_legacy by itself",
+            vop3(0x107, 0, a, a, 0).to_vec(),
+            false,
+        ),
+        (
+            "mul_legacy by a constant",
+            vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(),
+            false,
+        ),
+        (
+            "mul_legacy of a saturated",
+            two(saturated, vop3(0x107, 0, vgpr(5), b, 0)),
+            false,
+        ),
+        (
+            "max of a mul_legacy",
+            two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)),
+            false,
+        ),
     ];
-    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let numbers = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.3,
+        -2.5e-7,
+        3e38,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
     let mut cases = Vec::new();
     for (i, x) in numbers.iter().enumerate() {
         for (j, y) in numbers.iter().enumerate() {
@@ -2596,14 +2829,20 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
-            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| {
+                all.push(r)
+            });
             got.push(all);
         }
         assert_ne!(written[0], written[1], "{name}: written alike");
         for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
             let (x, y) = (f32::from_bits(was), f32::from_bits(is));
             let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
-            assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
+            assert!(
+                same,
+                "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                case.map(f32::from_bits)
+            );
         }
     }
 }

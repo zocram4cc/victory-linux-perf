@@ -84,6 +84,12 @@ pub(super) fn run_lanes(shader: &HostShader, constants: [u32; 4], dwords: u32) -
 pub(super) fn same_as_console(got: &[u32], want: &[u32]) {
     assert_eq!(got.len(), want.len());
     if let Some(n) = (0..want.len()).find(|&n| got[n] != want[n]) {
-        panic!("thread {}, dword {}: {:#x}, the console's {:#x}", n / 4, n % 4, got[n], want[n]);
+        panic!(
+            "thread {}, dword {}: {:#x}, the console's {:#x}",
+            n / 4,
+            n % 4,
+            got[n],
+            want[n]
+        );
     }
 }

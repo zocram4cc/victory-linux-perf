@@ -48,7 +48,13 @@ enum NodeAt {
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// the node's address, for the second half of a 128-byte node, and
     /// whether there is a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    Memory {
+        handle: V,
+        byte: V,
+        low: V,
+        high: V,
+        mapped: V,
+    },
 }
 
 /// The ray operands, as floats.
@@ -176,7 +182,16 @@ impl<'a> Lower<'a> {
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
-        if self.ray_probe { self.ray_probe_increment(0, None); }
+        if self.ray_probe {
+            self.ray_probe_increment(0, None);
+        }
+        let probed = if self.loop_probe {
+            let visit = self.loop_probe_count(crate::emit::loop_probe::VISITS);
+            let raw = self.bvh_node_words(at, None, 0, 4);
+            Some((visit, raw))
+        } else {
+            None
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -197,7 +212,9 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
         let triangle = self.bvh_triangle(at, kind, &ray);
-        if self.ray_probe { self.ray_probe_triangle(at, [pointer, pointer_high.unwrap_or(zero)], &ray, triangle); }
+        if self.ray_probe {
+            self.ray_probe_triangle(at, [pointer, pointer_high.unwrap_or(zero)], &ray, triangle);
+        }
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -217,6 +234,28 @@ impl<'a> Lower<'a> {
                 ],
             );
             results.push((phi, zero));
+        }
+        if let Some((visit, raw)) = probed {
+            use crate::emit::loop_probe::{RING, RING_SLOTS, RING_WORDS};
+            let mask = self.s.m.i32(RING_SLOTS - 1);
+            let slot = self.s.m.bin(self.cur, Bin::And, visit, mask);
+            let lane = self.lane_index();
+            let mut words = vec![lane, visit, pointer, self.as_int(ray.extent)];
+            words.extend(results.iter().map(|r| r.0));
+            words.extend(raw);
+            for (k, w) in words.into_iter().enumerate() {
+                self.loop_probe_store_at(RING, slot, RING_WORDS, k as u32, w);
+            }
+            let mut ray_words = vec![pointer_high.unwrap_or(zero)];
+            for &f in ray.origin.iter().chain(&ray.direction).chain(&ray.inverse) {
+                ray_words.push(self.as_int(f));
+            }
+            if let NodeAt::Memory { low, high, .. } = at {
+                ray_words.extend([low, high]);
+            }
+            for (k, w) in ray_words.into_iter().enumerate() {
+                self.loop_probe_store(crate::emit::loop_probe::NODE + k as u32, w);
+            }
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
@@ -312,7 +351,6 @@ impl<'a> Lower<'a> {
         self.end_guarded(hit, &[]);
     }
 
-
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
@@ -325,7 +363,7 @@ impl<'a> Lower<'a> {
             // which is zeros.
             let c = self.cur;
             let slot = self.s.m.i32(slot);
-            let handle = self.s.heap_handle(c, slot, false, false, (11, 0));
+            let handle = self.s.heap_handle(c, slot, false, (11, 0));
             let (base_low, base_high) =
                 (self.s.m.i32(base as u32), self.s.m.i32((base >> 32) as u32));
             let at = self.s.m.bin(c, Bin::Sub, low, base_low);
