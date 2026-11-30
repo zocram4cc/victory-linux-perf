@@ -176,6 +176,14 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+pub(crate) fn blob<'a>(this: This) -> Option<&'a [u8]> {
+    if this.is_null() {
+        return None;
+    }
+    let root = unsafe { &*(this as *const RootSignature) };
+    Some(&root.blob)
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,
