@@ -495,14 +495,13 @@ fn title_bytes(at: usize, n: usize) -> Option<Vec<u8>> {
         .then_some(b)
 }
 
-/// The text of the list file a switch names, `None` if the switch is unset. A
-/// file that cannot be read is an error, and an empty list: no program is on it.
+/// The text of a list file, `None` without a path. A file that cannot be read
+/// is an error, and an empty list: no program is on it.
 #[cfg(windows)]
-fn list_file(switch: &str) -> Option<String> {
-    let path = std::env::var_os(switch)?;
+fn list_text(path: Option<std::ffi::OsString>) -> Option<String> {
+    let path = path?;
     Some(std::fs::read_to_string(&path).unwrap_or_else(|e| {
         tracing::error!(
-            switch,
             path = %path.to_string_lossy(),
             error = %e,
             "the list of programs cannot be read: no program is on it"
@@ -584,7 +583,7 @@ fn native_compute_skipped(code: u64, hash_at: u64) -> bool {
     });
     static ONLY: std::sync::OnceLock<Option<(Vec<u64>, Vec<u32>)>> = std::sync::OnceLock::new();
     let only = ONLY.get_or_init(|| {
-        let text = list_file("VICTORY_NATIVE_COMPUTE_ONLY")?;
+        let text = list_text(std::env::var_os("VICTORY_NATIVE_COMPUTE_ONLY"))?;
         let (mut codes, mut hashes) = (Vec::new(), Vec::new());
         for line in text.lines().map(str::trim) {
             if let Some(h) = line.strip_prefix("h:") {
@@ -687,7 +686,7 @@ fn native_graphics_listed(key: u64) -> bool {
     static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> =
         std::sync::OnceLock::new();
     let only = ONLY.get_or_init(|| {
-        let text = list_file("VICTORY_NATIVE_GRAPHICS_ONLY")?;
+        let text = list_text(std::env::var_os("VICTORY_NATIVE_GRAPHICS_ONLY"))?;
         Some(
             text.lines()
                 .filter_map(|l| {
@@ -1015,5 +1014,13 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_list_is_an_empty_one() {
+        assert_eq!(list_text(None), None);
+        let missing = std::ffi::OsString::from("no-such-native-list.txt");
+        assert_eq!(list_text(Some(missing)).as_deref(), Some(""));
     }
 }
