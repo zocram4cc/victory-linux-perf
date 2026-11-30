@@ -4077,6 +4077,7 @@ mod write_pages;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
+pub use panel::f3_chord_key;
 mod place;
 pub(crate) mod rec;
 mod send;

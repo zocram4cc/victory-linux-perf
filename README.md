@@ -47,7 +47,7 @@ On this card the frame waits on memory traffic over PCIe, not on pixels; the con
 
 ## Controls
 
-- `F3`: show or hide the VIctory panel. `Shift+F3`: full or compact panel.
+- `F3`: show or hide the VIctory panel. `Shift+F3`: full or compact panel. Held with `F3`: an arrow key moves the panel to that corner, `+` or `-` resizes it, `0` resets its size. Those keys do not reach the title while `F3` is held.
 - `Esc`: pause menu. `F2`, `F6` or `` ` ``: free the mouse cursor.
 - Key bindings: `config/native-keys.default.txt` (re-read while playing).
 

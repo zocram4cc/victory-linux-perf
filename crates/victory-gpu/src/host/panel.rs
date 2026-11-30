@@ -203,6 +203,12 @@ const CHORDS: [(u16, Chord); 10] = [
     (VK_NUMPAD0, Chord::Reset),
 ];
 
+/// Whether the panel takes this key while `F3` is held (see `CHORDS`): the
+/// title and the native keys must not see it then.
+pub fn f3_chord_key(vk: u8) -> bool {
+    CHORDS.iter().any(|&(key, _)| key == u16::from(vk))
+}
+
 fn key_down(vk: u16) -> bool {
     // SAFETY: plain Windows key-state query.
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
