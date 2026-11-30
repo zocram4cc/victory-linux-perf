@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -8,7 +8,10 @@ use crate::descriptor::host::HostHeap;
 use crate::descriptor::{Heap, VIEW_TAG, View};
 
 pub(crate) const SLOTS: u32 = 1 << 20;
-pub(crate) const RESERVED: u32 = 2 * victory_shader::emit::RECORDS_CHUNKS + 1;
+/// The descriptors from `victory_shader::emit::records()` on, which shaders read by number: the
+/// chunks of title memory as read views, then as written views (`RECORDS_CHUNKS` each), then the
+/// table of places (`record_range`), then the table of slots (`record_slot`).
+pub(crate) const RESERVED: u32 = 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
 pub(crate) const BUFFER: u32 = 1 << 31;
 pub(crate) const UNCOVERED: u32 = 1 << 30;
 pub(crate) const SLOT: u32 = victory_shader::emit::RECORD_SLOTS;
@@ -19,6 +22,9 @@ const AUDIT: u32 = 8192;
 const LONG: u32 = 64;
 const BUSY: u32 = 1 << 30;
 const SIDE: usize = 64 << 20;
+const PLACES: usize = victory_shader::emit::RECORD_PLACES as usize;
+const PLACE: usize = 16;
+const KICKS: usize = 64;
 const MOST: u64 = 64 << 10;
 
 type Shard = Mutex<HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>>;
@@ -39,7 +45,7 @@ pub(crate) struct Canon {
 unsafe impl Send for Canon {}
 unsafe impl Sync for Canon {}
 
-static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 static STEP: AtomicU32 = AtomicU32::new(1);
 static REST: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -66,6 +72,7 @@ pub(crate) const FIRST: usize = 15;
 pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
+const UNPLACED: usize = 22;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
@@ -128,6 +135,10 @@ pub(crate) fn canon() -> Option<&'static Canon> {
                     Some(t) => c.host.raw_at(victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS, &t.buffer, t.offset, (ROWS * ROW) as u64),
                     None => tracing::error!("records: no table of the views' places; buffers read by their records read nothing"),
                 }
+                match places() {
+                    Some(p) => c.host.raw_at(victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS + 1, &p.card.buffer, p.card.offset, (PLACES * PLACE) as u64),
+                    None => tracing::error!("records: no table of the views' slots; textures read by their records read nothing"),
+                }
                 tracing::info!(slots = SLOTS, first = victory_shader::emit::records(), "records: the card reads the title's view records and its memory by address");
             }
             None => tracing::error!("records: no heap of views by record; shaders translated for it read nothing"),
@@ -145,10 +156,10 @@ pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
     }
 }
 
-/// The lists about to go may read the table of places (`row`), which the CPU writes with plain stores
-/// into memory that is write-combining when it lies in ReBAR VRAM (`VICTORY_UNIFIED_VRAM=1`, the
-/// run.sh default). The fence puts this thread's pending writes out before the card is given work,
-/// which a write-combining store needs before a reader may rely on it.
+/// The lists about to go may read the table of places (`row`) and the table of slots (`Places`), which
+/// the CPU writes with plain stores into memory that is write-combining when it lies in ReBAR VRAM
+/// (`VICTORY_UNIFIED_VRAM=1`, the run.sh default). The fence puts this thread's pending writes out
+/// before the card is given work, which a write-combining store needs before a reader may rely on it.
 pub(crate) fn before_send() {
     if on() {
         crate::um::mirror_wanted();
@@ -178,34 +189,130 @@ struct Table {
 unsafe impl Send for Table {}
 unsafe impl Sync for Table {}
 
+impl Table {
+    fn new(bytes: usize, name: &'static str, said: &'static str) -> Option<Table> {
+        let wanted = std::env::var_os("VICTORY_RECORDS_CARD").is_none_or(|v| v != "0");
+        let card = wanted.then(|| crate::um::own(bytes, true)).flatten().and_then(|at| {
+            let (buffer, offset) = crate::um::mirror_at(at as u64, bytes as u64)?;
+            Some(Table { buffer, offset, data: at })
+        });
+        let table = match card {
+            Some(table) => table,
+            None => {
+                let (buffer, data) = crate::host::host()?.upload_buffer(bytes as u64)?;
+                crate::host::name(&buffer, || name.to_owned());
+                Table { buffer, offset: 0, data: data as usize }
+            }
+        };
+        unsafe { std::ptr::write_bytes(table.data as *mut u8, 0, bytes) };
+        tracing::info!(
+            at = format_args!("{:#x}", table.data),
+            mb = bytes >> 20,
+            card = crate::um::dedicated_vram(table.data, bytes),
+            "records: {said}"
+        );
+        Some(table)
+    }
+}
+
 fn table() -> Option<&'static Table> {
-    static TABLE: OnceLock<Option<Table>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let bytes = ROWS * ROW;
-            let wanted = std::env::var_os("VICTORY_RECORDS_CARD").is_none_or(|v| v != "0");
-            let card = wanted.then(|| crate::um::own(bytes, true)).flatten().and_then(|at| {
-                let (buffer, offset) = crate::um::mirror_at(at as u64, bytes as u64)?;
-                Some(Table { buffer, offset, data: at })
-            });
-            let table = match card {
-                Some(table) => table,
-                None => {
-                    let (buffer, data) = crate::host::host()?.upload_buffer(bytes as u64)?;
-                    crate::host::name(&buffer, || "where the views of title memory lie, by record".to_owned());
-                    Table { buffer, offset: 0, data: data as usize }
-                }
-            };
-            unsafe { std::ptr::write_bytes(table.data as *mut u8, 0, bytes) };
-            tracing::info!(
-                at = format_args!("{:#x}", table.data),
-                mb = bytes >> 20,
-                card = crate::um::dedicated_vram(table.data, bytes),
-                "records: the table of the views' places"
-            );
-            Some(table)
+    static TABLE: LazyLock<Option<Table>> = LazyLock::new(|| Table::new(ROWS * ROW, "where the views of title memory lie, by record", "the table of the views' places"));
+    TABLE.as_ref()
+}
+
+/// The table of the views' slots, which the translator's `record_slot` reads: a record's two words
+/// (`first`, `second`) give two places (`victory_shader::emit::record_places`), and the slot of its
+/// view is in the one whose first two words are the record's own (`put`). `held` is what the CPU put
+/// in each place, which `insert` reads in place of the table (it may lie in write-combining memory).
+struct Places {
+    card: Table,
+    held: Box<[AtomicU32]>,
+    moving: Mutex<()>,
+}
+
+fn places() -> Option<&'static Places> {
+    static PLACES_TABLE: LazyLock<Option<Places>> = LazyLock::new(|| {
+        Some(Places {
+            card: Table::new(PLACES * PLACE, "the views' slots, by record", "the table of the views' slots")?,
+            held: (0..PLACES).map(|_| AtomicU32::new(0)).collect(),
+            moving: Mutex::new(()),
         })
-        .as_ref()
+    });
+    PLACES_TABLE.as_ref()
+}
+
+fn places_of(key: u64) -> [usize; 2] {
+    victory_shader::emit::record_places(key as u32, (key >> 32) as u32).map(|place| place as usize % PLACES)
+}
+
+impl Places {
+    /// Writes the place, its slot last and cleared first: a reader never takes the new key's slot for
+    /// the old key's.
+    fn put(&self, at: usize, key: u64, slot: u32) {
+        let to = (self.card.data + at * PLACE) as *mut u32;
+        // SAFETY: `at` is below `PLACES`, and the table is `PLACES * PLACE` bytes.
+        unsafe {
+            to.add(2).write_volatile(0);
+            to.write_volatile(key as u32);
+            to.add(1).write_volatile((key >> 32) as u32);
+            to.add(2).write_volatile(slot);
+        }
+        self.held[at].store(slot, Release);
+    }
+
+    /// The places from `first` on to an empty one (`path`, the count back): each full place is
+    /// followed by the other place of the key it holds. `None`: a cycle, or `KICKS` places full.
+    fn way(&self, keys: &[AtomicU64], first: usize, path: &mut [usize; KICKS + 1]) -> Option<usize> {
+        path[0] = first;
+        let mut n = 1;
+        loop {
+            let at = path[n - 1];
+            let slot = self.held[at].load(Acquire);
+            if slot == 0 {
+                return Some(n);
+            }
+            if n > KICKS {
+                return None;
+            }
+            let [a, b] = places_of(keys.get(slot as usize)?.load(Acquire));
+            let next = if a == at { b } else { a };
+            if path[..n].contains(&next) {
+                return None;
+            }
+            path[n] = next;
+            n += 1;
+        }
+    }
+
+    /// Puts `slot` in a place of `key`, moving the keys along a `way` each to its other place, the
+    /// last one first so that none is ever missing from both. False: no way to an empty place.
+    fn insert(&self, keys: &[AtomicU64], key: u64, slot: u32) -> bool {
+        let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        let [a, b] = places_of(key);
+        let mut path = [0; KICKS + 1];
+        let Some(n) = self.way(keys, a, &mut path).or_else(|| self.way(keys, b, &mut path)) else {
+            return false;
+        };
+        let way = &path[..n];
+        for pair in way.windows(2).rev() {
+            let moved = self.held[pair[0]].load(Acquire);
+            let Some(moved_key) = keys.get(moved as usize).map(|k| k.load(Acquire)) else {
+                return false;
+            };
+            self.put(pair[1], moved_key, moved);
+        }
+        self.put(way[0], key, slot);
+        true
+    }
+
+    fn remove(&self, key: u64, slot: u32) {
+        let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        for at in places_of(key) {
+            if self.held[at].load(Acquire) == slot {
+                self.put(at, 0, 0);
+            }
+        }
+    }
 }
 
 fn row(at: usize, view: Option<&View>) {
@@ -380,6 +487,9 @@ impl Canon {
             self.keys[slot as usize].store(key, Release);
             let words = [VIEW_TAG, key as u32, (key >> 32) as u32, slot];
             unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile(words) };
+            if !places().is_some_and(|p| p.insert(&self.keys, key, slot)) && STATS[UNPLACED].fetch_add(1, Relaxed) == 0 {
+                tracing::error!(key = format_args!("{key:#x}"), slot, "records: no place in the table of the views' slots; the view reads nothing");
+            }
             map.insert(key, slot);
             slot
         };
@@ -452,6 +562,9 @@ impl Canon {
                     continue;
                 }
                 map.remove(&key);
+                if let Some(p) = places() {
+                    p.remove(key, slot);
+                }
                 self.keys[slot as usize].store(0, Release);
                 unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
             }
