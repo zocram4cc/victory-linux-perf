@@ -396,7 +396,70 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO_DUMP") {
+        dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
+    }
     E_NOTIMPL
+}
+
+#[cfg(windows)]
+fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(usize, u64)>>> = Mutex::new(None);
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (at != 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b)).then_some(b)
+    };
+    let Some(d) = read(desc, 0x100) else {
+        return;
+    };
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    let key = if slot == 0x218 {
+        w(5)
+    } else if w(5) == 0 && w(9) == 0 {
+        w(13)
+    } else {
+        w(5) ^ (w(9) << 1)
+    };
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashSet::new);
+        if seen.len() >= 16384 || !seen.insert((slot, key)) {
+            return;
+        }
+    }
+    let sub = dir.join(format!("{slot:x}_{key:016x}"));
+    let _ = std::fs::create_dir_all(&sub);
+    let _ = std::fs::write(sub.join("desc.bin"), &d);
+    if let Some(r) = read(w(0) as usize, 0x80) {
+        let _ = std::fs::write(sub.join("root.bin"), r);
+        if let Some(blob) = crate::root::blob(w(0) as This) {
+            let _ = std::fs::write(sub.join("rts0.bin"), blob);
+        }
+    }
+    let pairs: &[usize] = if slot == 0x218 {
+        &[1, 3, 5, 7]
+    } else {
+        &[1, 3, 5, 7, 9, 11, 13, 15]
+    };
+    for &i in pairs {
+        let (at, size) = (w(i) as usize, w(i + 1) as usize);
+        if at == 0 || size == 0 || size > 1 << 20 {
+            continue;
+        }
+        if let Some(b) = read(at, size) {
+            let _ = std::fs::write(sub.join(format!("w{i}_{size:x}.bin")), b);
+        }
+    }
+    if slot == 0x218 {
+        for i in [9usize, 10] {
+            if let Some(b) = read(w(i) as usize, 0x100) {
+                let _ = std::fs::write(sub.join(format!("p{i}.bin")), b);
+            }
+        }
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
