@@ -890,6 +890,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
     });
     let hr = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
     if hr >= 0 && !out.is_null() {
+        // SAFETY: the creation succeeded, so `out` holds the probe.
         let made = unsafe { *out } as usize;
         PROBES
             .lock()

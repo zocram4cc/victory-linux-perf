@@ -180,6 +180,7 @@ pub(crate) fn blob<'a>(this: This) -> Option<&'a [u8]> {
     if this.is_null() {
         return None;
     }
+    // SAFETY: the title passes back one of our root signatures, or null (above).
     let root = unsafe { &*(this as *const RootSignature) };
     Some(&root.blob)
 }

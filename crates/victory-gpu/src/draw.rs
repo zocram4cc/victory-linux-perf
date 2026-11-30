@@ -1789,6 +1789,7 @@ impl State {
                 .iter()
                 .chain((self.depth != 0).then_some(&self.depth))
                 .find_map(|&t| crate::resource::host_resource(t as This))
+                // SAFETY: a plain query of the host resource, kept for the call.
                 .map_or(1, |r| unsafe { r.GetDesc() }.SampleDesc.Count),
             topology: self.topology,
         }
@@ -1810,6 +1811,7 @@ impl State {
                 .iter()
                 .chain((self.depth != 0).then_some(&self.depth))
                 .find_map(|&t| crate::resource::host_resource(t as This))
+                // SAFETY: a plain query of the host resource, kept for the call.
                 .map_or(0, |r| unsafe { r.GetDesc() }.SampleDesc.Count);
             let vertex: Vec<(usize, u32, u32)> =
                 self.vertex.iter().enumerate().filter(|(_, v)| v.address != 0).map(|(i, v)| (i, v.stride, v.size)).collect();
