@@ -1,16 +1,14 @@
-# 0x218 programs run natively with VICTORY_NATIVE_COMPUTE=1 (run.sh passes this file as VICTORY_NATIVE_COMPUTE_ONLY). One a line, h:<hex>: the first four bytes of the program's hash as a little-endian number.
+# 0x218 programs run natively with VICTORY_NATIVE_COMPUTE=1 (run.sh passes this file as VICTORY_NATIVE_COMPUTE_ONLY). One a line, h:<hex>: the first four bytes of the program's hash as a little-endian number. The upstream play list of 29 Nov (606 programs, whole families that translate): without the 16 of family 0x306fb970, one of which breaks a character's face in game.
 h:0012cbb2
 h:0012d2a5
 h:003cef3f
 h:005afae2
-h:0266a14f
 h:0294f16b
 h:02ad0e20
 h:033dfece
 h:0365fcb6
 h:0373aef6
 h:046c85e2
-h:04859988
 h:04fe8ac9
 h:055ae2c9
 h:05a76951
@@ -83,7 +81,6 @@ h:20c060c5
 h:20ee4831
 h:211735c6
 h:21c748a6
-h:21e7a369
 h:230eebe4
 h:23746de0
 h:23d3c933
@@ -153,7 +150,6 @@ h:4657ccd9
 h:468fcafc
 h:472d891d
 h:47b39227
-h:47fa3b75
 h:47fbffe2
 h:4825dfa7
 h:49be1bda
@@ -161,7 +157,6 @@ h:4a7afacf
 h:4af087e4
 h:4b63c616
 h:4ba856c4
-h:4bb2a1fa
 h:4be2f0a3
 h:4c05d683
 h:4ca1a5f3
@@ -206,14 +201,12 @@ h:5ec128e9
 h:5eced22c
 h:5f086bd9
 h:5ff2ae10
-h:60af1b0a
 h:60eeb3f1
 h:610b322b
 h:61558f15
 h:6191fec1
 h:62286741
 h:62660008
-h:628aa625
 h:6381f883
 h:6384b647
 h:6426c81d
@@ -226,7 +219,6 @@ h:65b70876
 h:65d855ae
 h:65fd337a
 h:6659f1c6
-h:665a3e10
 h:67b66cbb
 h:6812d509
 h:6839140d
@@ -250,7 +242,6 @@ h:6ee2c630
 h:6f5ff000
 h:6fbe6c74
 h:6fc92a81
-h:70373ac0
 h:71342046
 h:71ef03d7
 h:7303c1b2
@@ -311,7 +302,6 @@ h:88354d6b
 h:88990f6c
 h:89174a7d
 h:89ba6c80
-h:8a1c3482
 h:8a2a21d6
 h:8a56d0bc
 h:8b1fc57e
@@ -364,7 +354,6 @@ h:9fcc7855
 h:9fccd0ff
 h:9fe105b9
 h:a0b31d78
-h:a0ee3d27
 h:a1ae0196
 h:a1dd9720
 h:a20d0749
@@ -397,7 +386,6 @@ h:abdf56b9
 h:abf67ce6
 h:ac879746
 h:acfd616b
-h:ad2f86ea
 h:ad41c413
 h:ad652f69
 h:ae398b6e
@@ -449,7 +437,6 @@ h:bf6259c9
 h:bf9f30cd
 h:bff762b5
 h:bff88a6c
-h:c025ed4d
 h:c0289b1c
 h:c03353f2
 h:c07fba54
@@ -493,7 +480,6 @@ h:ceaa90d0
 h:cf0687fb
 h:d08044d1
 h:d195cac2
-h:d2207bd8
 h:d24fb3d7
 h:d328458d
 h:d382cc29
@@ -530,7 +516,6 @@ h:dc3e7f4e
 h:dcc9cfb0
 h:dd2169d0
 h:dd3cc534
-h:dd59bcf6
 h:ddb4f762
 h:ddd13649
 h:deb35f86
@@ -576,7 +561,6 @@ h:ee3351b5
 h:eeb871f2
 h:efdd3d70
 h:f001727d
-h:f003305a
 h:f0b1e014
 h:f11cb7f6
 h:f16e7ef9
