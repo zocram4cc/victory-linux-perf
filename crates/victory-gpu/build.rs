@@ -1,8 +1,12 @@
 //! Fingerprints the shader translator, so that cached translations
 //! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! only until the next build of anything. Also stamps the build with its short
+//! git commit (`VICTORY_BUILD`), which the statistics HUD names in screenshots
+//! and videos; `dev` outside a git checkout, and setting `VICTORY_BUILD`
+//! overrides it. Runs `git` read-only.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -13,6 +17,45 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn git(dir: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn watch(dir: &str, git_path: &str) {
+    if let Some(p) = git(dir, &["rev-parse", "--git-path", git_path]) {
+        let p = Path::new(dir).join(p);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+}
+
+/// `VICTORY_BUILD`: the short commit, or `dev`; rebuilt when HEAD moves.
+fn stamp() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
+    println!("cargo:rerun-if-env-changed=VICTORY_BUILD");
+    let stamp = std::env::var("VICTORY_BUILD")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| git(&dir, &["rev-parse", "--short=7", "HEAD"]))
+        .unwrap_or_else(|| "dev".to_owned());
+    watch(&dir, "HEAD");
+    watch(&dir, "packed-refs");
+    if let Some(head_ref) = git(&dir, &["symbolic-ref", "-q", "HEAD"]) {
+        watch(&dir, &head_ref);
+    }
+    println!("cargo:rustc-env=VICTORY_BUILD={stamp}");
 }
 
 fn main() {
@@ -42,4 +85,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    stamp();
 }
