@@ -20396,7 +20396,7 @@ mod tests {
 
     #[test]
     fn dead_descriptor_and_identity_proofs_reject_unsound_cases() {
-        VIEW_IDENTITY_HERE.set(Some(true));
+        super::VIEW_IDENTITY_HERE.set(Some(true));
         let lower_wide = |words: &[u32],
                           layout: Vec<RootParam>,
                           used: Vec<UsedResource>,
