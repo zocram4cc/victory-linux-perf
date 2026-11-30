@@ -1772,13 +1772,18 @@ impl State {
 
     fn bound(&self) -> crate::pipeline::host::Bound {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+        let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+        for (format, &h) in targets.iter_mut().zip(&self.target_handles) {
+            *format = crate::descriptor::rtv_record(h)
+                .and_then(|r| r.desc())
+                .map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format);
+        }
         crate::pipeline::host::Bound {
-            targets: self
-                .target_handles
-                .iter()
-                .map(|&h| crate::descriptor::rtv_record(h).and_then(|r| r.desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format))
-                .collect(),
-            depth: crate::descriptor::dsv_record(self.depth_handle).and_then(|r| r.depth_desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format),
+            targets,
+            count: self.target_handles.len(),
+            depth: crate::descriptor::dsv_record(self.depth_handle)
+                .and_then(|r| r.depth_desc())
+                .map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format),
             samples: self
                 .targets
                 .iter()

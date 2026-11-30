@@ -91,9 +91,15 @@ impl Default for GraphicsState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a draw binds, for [`GraphicsState::from_render_state`]: the render
+/// target formats (`count` of them; `targets` holds the first eight), the
+/// depth format, the sample count and the topology. A fixed array, so that a
+/// draw can compare it with the one its pipeline was made for without
+/// allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bound {
-    pub(crate) targets: Vec<DXGI_FORMAT>,
+    pub(crate) targets: [DXGI_FORMAT; 8],
+    pub(crate) count: usize,
     pub(crate) depth: DXGI_FORMAT,
     pub(crate) samples: u32,
     pub(crate) topology: u32,
@@ -216,11 +222,11 @@ impl GraphicsState {
         }
         g.depth.StencilReadMask = (r.stencil_ref_mask >> 8) as u8;
         g.depth.StencilWriteMask = (r.stencil_ref_mask >> 16) as u8;
-        if bound.targets.len() > 8 {
+        if bound.count > bound.targets.len() {
             return Err("more than eight render targets");
         }
-        g.targets.NumRenderTargets = bound.targets.len() as u32;
-        for (t, &f) in bound.targets.iter().enumerate() {
+        g.targets.NumRenderTargets = bound.count as u32;
+        for (t, &f) in bound.targets[..bound.count].iter().enumerate() {
             g.targets.RTFormats[t] = f;
         }
         g.depth_format = bound.depth;

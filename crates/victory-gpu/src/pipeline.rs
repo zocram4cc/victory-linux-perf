@@ -622,7 +622,7 @@ pub(crate) fn native_bind(this: This, bound: impl Fn() -> host::Bound) -> bool {
     let mut now = None;
     let (first, made) = n.made.get_or_init(|| {
         let b = bound();
-        now = Some(b.clone());
+        now = Some(b);
         let made = host::GraphicsState::from_render_state(&n.state, &b).map(|g| {
             let pending = Arc::new(make::Pending::new(p.shaders.clone(), Some(Box::new(g))));
             make::early(&pending, false);
@@ -633,7 +633,7 @@ pub(crate) fn native_bind(this: This, bound: impl Fn() -> host::Bound) -> bool {
                 crate::device::NATIVE_GRAPHICS[0]
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(
-                    targets = ?b.targets.iter().map(|f| f.0).collect::<Vec<_>>(),
+                    targets = ?b.targets.iter().take(b.count).map(|f| f.0).collect::<Vec<_>>(),
                     depth = b.depth.0,
                     samples = b.samples,
                     topology = b.topology,
