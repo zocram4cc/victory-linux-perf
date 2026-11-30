@@ -155,6 +155,38 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::quad_branches() {
             bytes.extend_from_slice(b"VICTORY_QUAD_BRANCHES=1");
         }
+        // The descriptor synthesis of card #31 and the stores and joins that go with it, each
+        // only when on, as above. The null view's loose reads count only with the null view.
+        if victory_shader::emit::null_view() {
+            bytes.extend_from_slice(b"VICTORY_NULL_VIEW=1");
+            if victory_shader::emit::d1_loose() {
+                bytes.extend_from_slice(b"VICTORY_D1_LOOSE=1");
+            }
+        }
+        if victory_shader::emit::partial_image_stores() {
+            bytes.extend_from_slice(b"VICTORY_PARTIAL_IMAGE_STORES=1");
+        }
+        if victory_shader::emit::view_identity() {
+            bytes.extend_from_slice(b"VICTORY_VIEW_IDENTITY=1");
+        }
+        // The other switches of the translator's newer lowering (some on unless `=0`), with the
+        // value they are set to, and nothing while unset.
+        for name in [
+            "VICTORY_PACK16",
+            "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
+            "VICTORY_NULL_GUARD_PROOF",
+            "VICTORY_DEAD_DESCRIPTOR_JOINS",
+            "VICTORY_DEAD_MARKERS",
+            "VICTORY_GATHER_LEVEL_CONST",
+            "VICTORY_FRONT_FACE_FLOAT",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -165,9 +197,6 @@ fn build() -> [u8; 32] {
     let records = victory_shader::emit::records();
     if records != 0 {
         hash.update(b"records");
-        if std::env::var_os("VICTORY_FAST_INLINE_CBV").is_some_and(|v| v == "1") {
-            hash.update(b"inline-cbv-branch-1");
-        }
         hash.update(&records.to_le_bytes());
         hash.update(&victory_shader::emit::RECORDS_REVISION.to_le_bytes());
         hash.update(&victory_shader::emit::record_twins().to_le_bytes());
@@ -362,8 +391,13 @@ const STAGES: [HwStage; 8] = [
     HwStage::Cs,
 ];
 
+const VERTEX_TABLE_CODE: u32 = 0xFFFF_0001;
+const VERTEX_OFFSET_CODE: u32 = 0xFFFF_0002;
+
 fn root_code(r: RootType) -> u32 {
     match r {
+        RootType::VertexBufferTable => VERTEX_TABLE_CODE,
+        RootType::VertexOffset => VERTEX_OFFSET_CODE,
         RootType::Constants => 0,
         RootType::Descriptor => 1,
         RootType::Table => 2,
@@ -376,6 +410,8 @@ fn root_code(r: RootType) -> u32 {
 
 fn root_type(code: u32) -> RootType {
     match code {
+        VERTEX_TABLE_CODE => RootType::VertexBufferTable,
+        VERTEX_OFFSET_CODE => RootType::VertexOffset,
         0 => RootType::Constants,
         1 => RootType::Descriptor,
         2 => RootType::Table,
