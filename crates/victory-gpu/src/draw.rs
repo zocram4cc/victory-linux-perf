@@ -1591,8 +1591,10 @@ impl State {
                 h => crate::descriptor::heap(h as This).start.wrapping_sub(u64::from(victory_shader::emit::RECORDS_SPACE)) as u32,
             };
         }
-        if kind == victory_shader::emit::USER_VIEW_HEAP_START
-            || kind == victory_shader::emit::USER_SAMPLER_HEAP_START
+        // The heap starts the native programs read (`device::native_on`).
+        if crate::device::native_on()
+            && (kind == victory_shader::emit::USER_VIEW_HEAP_START
+                || kind == victory_shader::emit::USER_SAMPLER_HEAP_START)
         {
             let which = usize::from(kind == victory_shader::emit::USER_SAMPLER_HEAP_START);
             return match self.heaps[which] {

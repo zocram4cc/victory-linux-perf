@@ -458,6 +458,14 @@ fn native(
     (hr >= 0).then_some(hr)
 }
 
+/// Whether a native pipeline can be made at all. The heap starts that the
+/// native programs' descriptors read (draw.rs) are answered only then: with
+/// both switches off, every shader gets what it got before.
+#[cfg(windows)]
+pub(crate) fn native_on() -> bool {
+    native_compute_on() || native_graphics_on()
+}
+
 #[cfg(windows)]
 fn native_compute_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
