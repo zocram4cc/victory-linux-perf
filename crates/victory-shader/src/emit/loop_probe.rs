@@ -19,7 +19,7 @@ pub fn named() -> &'static str {
     static NAMED: OnceLock<String> = OnceLock::new();
     NAMED.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            crate::envs::var("VICTORY_LOOP_PROBE").unwrap_or_default()
+            std::env::var("VICTORY_LOOP_PROBE").unwrap_or_default()
         } else {
             String::new()
         }
@@ -34,7 +34,7 @@ pub const TAG_WORDS: u32 = super::shader::MEMORY_FAULTS + 2 * CAP_SLOTS;
 pub fn tags() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *ON.get_or_init(|| crate::envs::var_os("VICTORY_FAULT_TAGS").is_some_and(|v| v == "1"))
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_TAGS").is_some_and(|v| v == "1"))
 }
 
 pub fn tag_of(container: &[u8]) -> Option<u32> {

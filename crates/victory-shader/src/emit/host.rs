@@ -105,7 +105,7 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
 /// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
 /// default if there is no suitable enumerated adapter.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
-    let requested = crate::envs::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
     let requested = requested.trim();
     // SAFETY: plain adapter queries and device creation.
     unsafe {
@@ -171,12 +171,12 @@ fn an_explicit_adapter_matches_an_index_or_name() {
 impl Host {
     /// The preferred hardware adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
-        let warp = warp || crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if crate::envs::var_os("VICTORY_D3D12_DEBUG").is_some() {
+            if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug

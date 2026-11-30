@@ -4,7 +4,7 @@ pub const TEXTURE: u32 = 3 << 13;
 
 pub fn named() -> &'static str {
     static NAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAMED.get_or_init(|| crate::envs::var("VICTORY_SHADER_SICK").unwrap_or_default())
+    NAMED.get_or_init(|| std::env::var("VICTORY_SHADER_SICK").unwrap_or_default())
 }
 
 pub fn applies_to(container: &[u8]) -> bool {
@@ -21,7 +21,7 @@ pub fn applies_to(container: &[u8]) -> bool {
 pub fn over() -> f32 {
     static OVER: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *OVER.get_or_init(|| {
-        crate::envs::var("VICTORY_SHADER_SICK_OVER")
+        std::env::var("VICTORY_SHADER_SICK_OVER")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|v: &f32| *v > 0.0)

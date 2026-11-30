@@ -10,7 +10,6 @@ pub(crate) mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
-mod envs;
 pub mod gfx10;
 pub mod io;
 pub mod ir;

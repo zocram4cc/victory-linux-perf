@@ -558,13 +558,13 @@ fn view_heap_sgpr(code: &[u8], user_sgprs: u8, taken: &[u8]) -> Option<u8> {
     let insts = match crate::gfx10::decode(code) {
         Ok(i) => i,
         Err(e) => {
-            if crate::envs::var_os("VICTORY_WHY_HEAP").is_some() {
+            if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
                 eprintln!("WHY-HEAP the code does not decode: {e}");
             }
             return None;
         }
     };
-    if crate::envs::var_os("VICTORY_WHY_HEAP").is_some() {
+    if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
         eprintln!(
             "WHY-HEAP {} instructions, last at {:#x}",
             insts.len(),
@@ -579,7 +579,7 @@ fn view_heap_sgpr(code: &[u8], user_sgprs: u8, taken: &[u8]) -> Option<u8> {
     // deep inside branches, e.g. `218_0000000f005f3e00` at 0x8a0); only the
     // last two user SGPRs count, the only places the census found.
     for inst in insts.iter() {
-        if crate::envs::var_os("VICTORY_WHY_HEAP").is_some() {
+        if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
             HEAP_PREV.with(|p| {
                 let mut p = p.borrow_mut();
                 if let Some((o, n, b)) = p.take()
@@ -662,7 +662,7 @@ fn view_heap_sgpr(code: &[u8], user_sgprs: u8, taken: &[u8]) -> Option<u8> {
             Some("s_load_dwordx4" | "s_load_dwordx8") if inst.words.len() >= 2 => {
                 let base = ((w & 0x3f) * 2) as usize;
                 let soffset = (inst.words[1] >> 25) as usize;
-                if crate::envs::var_os("VICTORY_WHY_HEAP").is_some() && base + 1 < st.len() {
+                if std::env::var_os("VICTORY_WHY_HEAP").is_some() && base + 1 < st.len() {
                     let d = |x: S| match x {
                         S::User(u) => format!("user{u}"),
                         S::Plus(u) => format!("plus{u}"),
@@ -872,7 +872,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // it in s[n-1].
     if let Ok(f) = entry(FSPX_ROOT_FLAGS).and_then(|b| u32_at(b, 0)) {
         heaps_from_flags(&mut layout, user_sgprs, f)?;
-        if crate::envs::var_os("VICTORY_WHY_HEAP").is_some() {
+        if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
             eprintln!(
                 "WHY-HEAP from the root signature flags {f:#x}: layout {:?}",
                 layout
@@ -895,7 +895,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         });
     }
     let view_heap = view_heap_sgpr(code, user_sgprs, &taken);
-    if crate::envs::var_os("VICTORY_WHY_HEAP").is_some() {
+    if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
         eprintln!(
             "WHY-HEAP user SGPRs {user_sgprs}, view heap from the code {view_heap:?}, layout {:?}",
             layout

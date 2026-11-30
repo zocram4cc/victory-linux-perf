@@ -9,7 +9,7 @@ pub fn enabled() -> bool {
     cfg!(feature = "diagnostics")
         && *ON.get_or_init(|| {
             matches!(
-                crate::envs::var("VICTORY_CAPTURE_RAY_INTERSECTIONS").as_deref(),
+                std::env::var("VICTORY_CAPTURE_RAY_INTERSECTIONS").as_deref(),
                 Ok("1") | Ok(NAME)
             )
         })

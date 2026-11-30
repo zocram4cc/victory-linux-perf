@@ -291,7 +291,7 @@ pub fn track(
                         }
                         _ => None,
                     };
-                    if crate::envs::var_os("VICTORY_WHY_BVH").is_some() {
+                    if std::env::var_os("VICTORY_WHY_BVH").is_some() {
                         let def = |k: u8| match *rsrc {
                             Operand::Scalar { code, .. } => inst
                                 .read(Reg::S(code + k))
@@ -405,7 +405,7 @@ pub fn track(
             Ok(proof) => Some(proof),
             Err(why) => {
                 let shape = t.waterfall_shape(block, &accesses, &reads, &loads);
-                if shape.is_none() && crate::envs::var_os("VICTORY_WHY_WATERFALL").is_some() {
+                if shape.is_none() && std::env::var_os("VICTORY_WHY_WATERFALL").is_some() {
                     eprintln!("WHY-WATERFALL table-offset loop in block {block} not proven: {why}");
                 }
                 shape
@@ -1179,7 +1179,7 @@ impl<'a> Tracer<'a> {
                 dynamic2: second,
             });
         }
-        let why = crate::envs::var_os("VICTORY_WHY_ADDRESS").is_some();
+        let why = std::env::var_os("VICTORY_WHY_ADDRESS").is_some();
         let Some(reg) = self.inputs[base.0 as usize] else {
             if why {
                 eprintln!(
@@ -1211,7 +1211,7 @@ impl<'a> Tracer<'a> {
         if !self.high_half(hi, high, Some(base))
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
-            if crate::envs::var_os("VICTORY_WHY_HIGH").is_some() {
+            if std::env::var_os("VICTORY_WHY_HIGH").is_some() {
                 let d = |t: Term| match t {
                     Term::Const(c) => format!("{c:#x}"),
                     Term::Value(x) => match (
@@ -1349,7 +1349,7 @@ impl<'a> Tracer<'a> {
                 // (at most once per path, never chained or cycled).
                 todo.push((t, prune, false));
             } else {
-                if crate::envs::var_os("VICTORY_WHY_HIGH").is_some() {
+                if std::env::var_os("VICTORY_WHY_HIGH").is_some() {
                     eprintln!(
                         "WHY-ZERO at access block {:?}, lanes {}",
                         self.at.get(),
@@ -1526,7 +1526,7 @@ impl<'a> Tracer<'a> {
         match self.def(v).map(|i| i.name()) {
             Some(n) if n.starts_with("s_load_") => "an address loaded from memory",
             None => {
-                if crate::envs::var_os("VICTORY_WHY_PHI_ADDRESS").is_some()
+                if std::env::var_os("VICTORY_WHY_PHI_ADDRESS").is_some()
                     && let Some((b, i)) = self.phis[v.0 as usize]
                 {
                     let ph = &self.p.blocks[b].phis[i];
@@ -1561,7 +1561,7 @@ impl<'a> Tracer<'a> {
                 "an address from a phi"
             }
             _ => {
-                if crate::envs::var_os("VICTORY_WHY_ADDRESS").is_some() {
+                if std::env::var_os("VICTORY_WHY_ADDRESS").is_some() {
                     let inst = self.def(v);
                     let leaves: Vec<String> = self
                         .leaves(v)
@@ -1768,7 +1768,7 @@ impl<'a> Tracer<'a> {
                 if self.def(v).is_some_and(|i| i.name().starts_with("s_load_")))
         };
         // P.4 census (`VICTORY_WHY_DESCRIPTOR=1`): what made each word.
-        if crate::envs::var_os("VICTORY_WHY_DESCRIPTOR").is_some() {
+        if std::env::var_os("VICTORY_WHY_DESCRIPTOR").is_some() {
             let what: Vec<String> = words
                 .iter()
                 .map(|w| match *w {
@@ -2644,7 +2644,7 @@ impl<'a> Tracer<'a> {
         const SPLIT: &str = "a waterfall loop nested in another or split over blocks";
         const SELECT: &str = "a waterfall loop whose compares do not select the access's lanes";
         let sel = |k: u32| {
-            if crate::envs::var_os("VICTORY_WHY_WATERFALL").is_some() {
+            if std::env::var_os("VICTORY_WHY_WATERFALL").is_some() {
                 eprintln!("WHY-WATERFALL select check {k} fails");
             }
             SELECT
@@ -2690,7 +2690,7 @@ impl<'a> Tracer<'a> {
         {
             return Err(SPLIT);
         }
-        if crate::envs::var_os("VICTORY_WHY_WATERFALL").is_some() {
+        if std::env::var_os("VICTORY_WHY_WATERFALL").is_some() {
             let i = &block.insts[access];
             let lo = i.read(Reg::S(EXEC));
             eprintln!(
@@ -3081,7 +3081,7 @@ impl<'a> Tracer<'a> {
         match (odd.as_slice(), constant) {
             ([one], 0) => Term::Value(*one),
             _ => {
-                if crate::envs::var_os("VICTORY_WHY_XOR").is_some() {
+                if std::env::var_os("VICTORY_WHY_XOR").is_some() {
                     let names: Vec<String> = odd
                         .iter()
                         .map(|&x| match (self.def(x), self.inputs[x.0 as usize]) {

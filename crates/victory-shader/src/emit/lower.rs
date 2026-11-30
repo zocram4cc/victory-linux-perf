@@ -148,7 +148,7 @@ pub fn partial_image_stores() -> bool {
 /// `VICTORY_NULL_GUARD_PROOF=1`: require [`Lower::null_guarded`] (card #31, being measured).
 fn null_guard_proof() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envs::var_os("VICTORY_NULL_GUARD_PROOF").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_GUARD_PROOF").is_some_and(|v| v == "1"))
 }
 
 enum Stop {
@@ -1861,7 +1861,7 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
             }
         }
     }
-    if crate::envs::var_os("VICTORY_WAVE_DUMP").is_some() {
+    if std::env::var_os("VICTORY_WAVE_DUMP").is_some() {
         eprintln!(
             "WAVE64-LDS-FLAGS blocks={blocks:?} flag={flags:?} stored={stored:?} leaks={leaks:?}"
         );
@@ -2486,7 +2486,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                if wave == 64 && crate::envs::var_os("VICTORY_WAVE_WHY").is_some() {
+                if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
                     let mut why: Vec<&str> = Vec::new();
                     for i in insts() {
                         let n = i.name();
@@ -3561,7 +3561,7 @@ impl<'a> Lower<'a> {
                     // No wave overlaps this one (see `ordered_section`).
                     None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
                     None => {
-                        if crate::envs::var_os("VICTORY_WHY_INPUT").is_some() {
+                        if std::env::var_os("VICTORY_WHY_INPUT").is_some() {
                             eprintln!(
                                 "WHY-INPUT s{n} read before written; initialized {:?}",
                                 self.x.io.initialized_sgprs
@@ -4137,7 +4137,7 @@ impl<'a> Lower<'a> {
         let mut todo = vec![(v, true)];
         let mut seen = HashSet::new();
         let mut nulls = Vec::new();
-        if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+        if std::env::var_os("VICTORY_WHY_D1").is_some() {
             eprintln!("WHY-D1-START {v:?}");
         }
         while let Some((v, direct)) = todo.pop() {
@@ -4146,7 +4146,7 @@ impl<'a> Lower<'a> {
             }
             for (bi, b) in self.x.p.blocks.iter().enumerate() {
                 // A join passes each incoming value through whole: followed too.
-                if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                if std::env::var_os("VICTORY_WHY_D1").is_some() {
                     for p in b.phis.iter().filter(|p| p.args.contains(&v)) {
                         let from: Vec<usize> = p
                             .args
@@ -4181,7 +4181,7 @@ impl<'a> Lower<'a> {
                                 self.edge_unread_through(p.value, bi, q)
                                     || self.path_never_reads(p.value, bi, q)
                             });
-                    if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                    if std::env::var_os("VICTORY_WHY_D1").is_some() {
                         eprintln!(
                             "WHY-D1-EDGE {:?} unread {unread} phi_uses {} back {:?}",
                             p.value,
@@ -4325,7 +4325,7 @@ impl<'a> Lower<'a> {
                         todo.extend(i.writes.iter().map(|w| (w.1, false)));
                         continue;
                     }
-                    if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                    if std::env::var_os("VICTORY_WHY_D1").is_some() {
                         eprintln!(
                             "WHY-D1 {:#x} {n} at {at:?} {:?} (value {v:?} direct {direct})",
                             i.machine.offset, i.fields
@@ -4388,7 +4388,7 @@ impl<'a> Lower<'a> {
                         if null_clean && bound_side == Some(v) {
                             continue;
                         }
-                        if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                        if std::env::var_os("VICTORY_WHY_D1").is_some() {
                             eprintln!(
                                 "WHY-NULL select {:#x} null_clean {null_clean} bound_side {:?} v {v:?}",
                                 i.machine.offset, bound_side
@@ -4399,7 +4399,7 @@ impl<'a> Lower<'a> {
                     let pure = matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
                         && !i.writes.iter().any(|w| matches!(w.0, Reg::S(c) if c == crate::ir::EXEC || c == crate::ir::EXEC + 1));
                     if !pure {
-                        if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                        if std::env::var_os("VICTORY_WHY_D1").is_some() {
                             eprintln!("WHY-NULL use {:#x} {n} {:?}", i.machine.offset, i.fields);
                         }
                         return false;
@@ -6201,7 +6201,7 @@ impl<'a> Lower<'a> {
         };
         dead(lo)
             && (!self.x.native.wave64 || dead(hi))
-            && !crate::envs::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|x| x == "0")
+            && !std::env::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|x| x == "0")
     }
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
@@ -7915,7 +7915,7 @@ impl<'a> Lower<'a> {
                 Err(unsupported(offset, why))
             }
             Err(why) => {
-                if crate::envs::var_os("VICTORY_WHY_DEFER").is_some() {
+                if std::env::var_os("VICTORY_WHY_DEFER").is_some() {
                     eprintln!(
                         "WHY-DEFER {:#x} {}: {why}",
                         inst.machine.offset,
@@ -8118,10 +8118,10 @@ impl<'a> Lower<'a> {
     /// run, and the assumption is safe there (`p4-shortcuts.md` #2).
     fn dead_marker(&mut self, qb: usize, b: usize, at: u32) {
         use super::shader::{MEMORY_FAULTS, SLOT_FAULTS, SLOT_MEMORY};
-        if crate::envs::var_os("VICTORY_WHY_DEAD").is_some() {
+        if std::env::var_os("VICTORY_WHY_DEAD").is_some() {
             eprintln!("WHY-DEAD assumed edge into join at {at:#x} (host block {qb}, IR block {b})");
         }
-        if !crate::envs::var_os("VICTORY_DEAD_MARKERS").is_some_and(|v| v == "1") {
+        if !std::env::var_os("VICTORY_DEAD_MARKERS").is_some_and(|v| v == "1") {
             return;
         }
         let Some(to) = self.s.m.only_successor(qb) else {
@@ -8219,7 +8219,7 @@ impl<'a> Lower<'a> {
                         if self.x.res.waterfall.compares.contains(&(bi, ii)) {
                             continue;
                         }
-                        if crate::envs::var_os("VICTORY_WHY_DEAD").is_some() {
+                        if std::env::var_os("VICTORY_WHY_DEAD").is_some() {
                             eprintln!(
                                 "WHY-DESCRIPTOR-ONLY stops at {:#x} {name} (waterfall compares known: {})",
                                 i.machine.offset,
@@ -8444,7 +8444,7 @@ impl<'a> Lower<'a> {
                         .zip(&p.blocks[pb].preds)
                         .any(|(a, &pq)| *a == x && self.rpo[pq] >= self.rpo[pb])
                     {
-                        if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+                        if std::env::var_os("VICTORY_WHY_D1").is_some() {
                             eprintln!("WHY-D1-THROUGH back edge into {:#x}", p.blocks[pb].offset);
                         }
                         return false;
@@ -8474,7 +8474,7 @@ impl<'a> Lower<'a> {
             let mut all = edge.clone();
             all.push((st.reach[r], true));
             let unsat = !st.bools.meet(&all);
-            if !unsat && crate::envs::var_os("VICTORY_WHY_D1").is_some() {
+            if !unsat && std::env::var_os("VICTORY_WHY_D1").is_some() {
                 eprintln!(
                     "WHY-D1-THROUGH edge {:#x}->{:#x} meets reader {:#x}",
                     p.blocks[q].offset, p.blocks[b].offset, p.blocks[r].offset
@@ -8498,7 +8498,7 @@ impl<'a> Lower<'a> {
     /// leaves the descriptor there sets a flag the data's reads are behind).
     fn path_never_reads(&self, v: Value, b: usize, q: usize) -> bool {
         use std::collections::{BTreeMap, BTreeSet};
-        let why = crate::envs::var_os("VICTORY_WHY_D1").is_some();
+        let why = std::env::var_os("VICTORY_WHY_D1").is_some();
         let p = self.x.p;
         #[derive(Clone, PartialEq)]
         struct St {
@@ -10357,7 +10357,7 @@ impl<'a> Lower<'a> {
                 }
                 static WHY_STALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let why_stale =
-                    *WHY_STALE.get_or_init(|| crate::envs::var_os("VICTORY_WHY_STALE").is_some());
+                    *WHY_STALE.get_or_init(|| std::env::var_os("VICTORY_WHY_STALE").is_some());
                 // A buffer view the code only takes the address of, to walk
                 // the memory behind it (a ray-tracing structure): the address
                 // from the host, the other dwords have no value.
@@ -10417,7 +10417,7 @@ impl<'a> Lower<'a> {
                     }
                     return Ok(());
                 }
-                if crate::envs::var_os("VICTORY_DESC_WHY").is_some() {
+                if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                     eprintln!(
                         "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
                         inst.machine.offset,
@@ -10620,7 +10620,7 @@ impl<'a> Lower<'a> {
                 // runtime view identifies the stride of this descriptor.
                 if stride > 1
                     && stride < 1 << 14
-                    && crate::envs::var_os("VICTORY_ASSUME_DESCRIPTOR_STRIDE")
+                    && std::env::var_os("VICTORY_ASSUME_DESCRIPTOR_STRIDE")
                         .is_some_and(|v| v == "1")
                 {
                     words.push((1, self.s.m.i32(stride << 16)));
@@ -10735,7 +10735,7 @@ impl<'a> Lower<'a> {
                         }
                         static WHY_STALE_D1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         let why_stale_d1 = *WHY_STALE_D1
-                            .get_or_init(|| crate::envs::var_os("VICTORY_WHY_STALE").is_some());
+                            .get_or_init(|| std::env::var_os("VICTORY_WHY_STALE").is_some());
                         if why_stale_d1 && rel == 1 && image.is_none() {
                             let root = self
                                 .scalar
@@ -10923,7 +10923,7 @@ impl<'a> Lower<'a> {
                                 todo.extend(leaves);
                                 continue;
                             }
-                            if crate::envs::var_os("VICTORY_WHY_IDENTITY").is_some() {
+                            if std::env::var_os("VICTORY_WHY_IDENTITY").is_some() {
                                 eprintln!(
                                     "WHY-IDENTITY compared at {:#x} {name} with a non-descriptor",
                                     i.machine.offset
@@ -10932,7 +10932,7 @@ impl<'a> Lower<'a> {
                             return false;
                         }
                         if !self.is_pure_descriptor_use(i, (bi, ii), reg) {
-                            if crate::envs::var_os("VICTORY_WHY_IDENTITY").is_some() {
+                            if std::env::var_os("VICTORY_WHY_IDENTITY").is_some() {
                                 let k = match &i.fields {
                                     Fields::Sop { src, .. } => src
                                         .iter()
@@ -11786,7 +11786,7 @@ impl<'a> Lower<'a> {
                 Ok(self.s.sampler_handle(self.cur, n))
             }
             Source::Constant(w) => {
-                if crate::envs::var_os("VICTORY_WHY_CONSTANT").is_some() {
+                if std::env::var_os("VICTORY_WHY_CONSTANT").is_some() {
                     eprintln!(
                         "WHY-CONSTANT resource descriptor {:08x?} at {:#x} {}",
                         w,
@@ -12648,7 +12648,7 @@ impl<'a> Lower<'a> {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ if from_memory => {}
             r => {
-                if crate::envs::var_os("VICTORY_WHY_OUTSIDE").is_some() {
+                if std::env::var_os("VICTORY_WHY_OUTSIDE").is_some() {
                     eprintln!(
                         "OUTSIDE at {:?} {} {:?} root {:?} layout {:?}",
                         load,
@@ -12747,7 +12747,7 @@ impl<'a> Lower<'a> {
             // With DPP: src0 read from the lane DPP names (the same `dpp` as
             // every other DPP VALU op, through `src0`); only where every lane
             // writes its bit (no row or bank mask leaving lanes out).
-            if v.dpp.is_some() && crate::envs::var_os("VICTORY_WHY_DPP").is_some() {
+            if v.dpp.is_some() && std::env::var_os("VICTORY_WHY_DPP").is_some() {
                 eprintln!(
                     "WHY-DPP compare at {:#x} {} words {:08x?} dpp {:?}",
                     inst.machine.offset,
@@ -15400,7 +15400,7 @@ impl<'a> Lower<'a> {
                 // shader outside 0x1c8 uses them too, and the arms of the player
                 // looked wrong after they went in, 28 Nov; not yet tied to them).
                 static PACK16: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                    crate::envs::var_os("VICTORY_PACK16").is_none_or(|v| v != "0")
+                    std::env::var_os("VICTORY_PACK16").is_none_or(|v| v != "0")
                 });
                 if !*PACK16 {
                     return Err(name);
@@ -16263,7 +16263,7 @@ impl<'a> Lower<'a> {
             // one texel at once could lose one's write.
             // `VICTORY_PARTIAL_IMAGE_STORES=1` takes them; without it they are refused, as before.
             let merge = *dmask != 0xF && !counter && !prefix;
-            if merge && crate::envs::var_os("VICTORY_WHY_MERGE").is_some() {
+            if merge && std::env::var_os("VICTORY_WHY_MERGE").is_some() {
                 eprintln!(
                     "WHY-MERGE image store of mask {dmask:#x} merged with a read of the texel at {:#x}",
                     inst.machine.offset
@@ -16862,7 +16862,7 @@ impl<'a> Lower<'a> {
                         // `VICTORY_GATHER_LEVEL_CONST=<f32>` makes every
                         // level gather read that value, so that an occlusion
                         // test against the depth pyramid can be ruled in or out.
-                        if let Some(k) = crate::envs::var("VICTORY_GATHER_LEVEL_CONST")
+                        if let Some(k) = std::env::var("VICTORY_GATHER_LEVEL_CONST")
                             .ok()
                             .and_then(|v| v.parse::<f32>().ok())
                         {
@@ -18542,7 +18542,7 @@ impl<'a> Lower<'a> {
         }
         static NO_DEAD_JOINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_dead_joins = *NO_DEAD_JOINS.get_or_init(|| {
-            crate::envs::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|v| v == "0")
+            std::env::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|v| v == "0")
         });
         let mut retries: Vec<(Value, Why)> = Vec::new();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
@@ -18663,7 +18663,7 @@ impl<'a> Lower<'a> {
                                 .insts
                                 .first()
                                 .map_or(b as u32, |i| i.machine.offset as u32);
-                            if crate::envs::var_os("VICTORY_WHY_DEAD").is_some() {
+                            if std::env::var_os("VICTORY_WHY_DEAD").is_some() {
                                 let readers: Vec<String> = p
                                     .blocks
                                     .iter()
@@ -18752,7 +18752,7 @@ fn front_face_float_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envs::var_os("VICTORY_FRONT_FACE_FLOAT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRONT_FACE_FLOAT").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -18764,7 +18764,7 @@ thread_local! {
 fn assume_dead_joins() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        crate::envs::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|v| v == "assume")
+        std::env::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|v| v == "assume")
     })
 }
 

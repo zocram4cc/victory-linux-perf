@@ -327,7 +327,7 @@ fn unspill(
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
-            if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_some() {
+            if std::env::var_os("VICTORY_WHY_UNSPILL").is_some() {
                 eprintln!("WHY-UNSPILL none: effects unknown for {name}");
             }
             return Vec::new();
@@ -392,7 +392,7 @@ fn unspill(
         } else {
             parks.len()
         };
-        if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_some() && stores[reg] {
+        if std::env::var_os("VICTORY_WHY_UNSPILL").is_some() && stores[reg] {
             let first_name = first.and_then(|f| list[f].name()).unwrap_or("-");
             let other_name = list[last].name().unwrap_or("?");
             eprintln!(
