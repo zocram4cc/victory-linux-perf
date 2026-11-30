@@ -862,14 +862,19 @@ pub(crate) extern "system" fn create_compute(
     )
 }
 
+/// A compute pipeline from a container the device made from a 0x218
+/// description's pieces. Refused (`E_NOTIMPL`) if the container does not
+/// translate, and then the title goes without the pipeline. The translation
+/// is the shader's own, so the first draw does not translate it again.
+#[cfg(windows)]
 pub(crate) fn create_compute_from(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
-    hand_out(
-        vec![shader("compute", container)],
-        #[cfg(windows)]
-        None,
-        iid,
-        out,
-    )
+    let shader = shader("compute", container);
+    let translates =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shader.translated().is_some()));
+    if !matches!(translates, Ok(true)) {
+        return crate::object::E_NOTIMPL;
+    }
+    hand_out(vec![shader], None, iid, out)
 }
 
 #[cfg(windows)]
