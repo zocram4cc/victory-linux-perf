@@ -82,6 +82,12 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handler stops the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
 | `VICTORY_BVH_BUILDER` | off | `1`: experimental ray tracing |
+| `VICTORY_NATIVE_COMPUTE` | off | `1`: the title's own compute programs (device method 0x218), translated, instead of going without them; `run.sh` limits them to `config/native-compute.txt` (`VICTORY_NATIVE_COMPUTE_ONLY`; an unreadable list means none) |
+| `VICTORY_NATIVE_COMPUTE_SKIP` / `_MAX` / `_LOG` | unset | programs left out by hash / at most N made / log the calls in a range |
+| `VICTORY_NATIVE_GRAPHICS` | off | `1`: the title's own graphics programs (device method 0x1c8); `probe`: count them only. Experimental |
+| `VICTORY_PARTIAL_IMAGE_STORES` | off | `1`: image stores of some channels as read-modify-write (two threads writing other channels of one texel can lose a write) |
+| `VICTORY_NULL_VIEW` / `VICTORY_D1_LOOSE` | off | `1`: a view's second word made up where the translator cannot prove it (not exact) |
+| `VICTORY_VIEW_IDENTITY` | off | `1`: views compared by heap slot in waterfall loops |
 | `VICTORY_PANEL` | `1` | `compact` or `0`: the panel's initial state |
 | `SAFE` | `0` | `1`: conservative fallback switches |
 | `MUTE` | `0` | `1`: no audio |
@@ -93,6 +99,7 @@ The switches of the shared memory are in [docs/unified-memory.md](docs/unified-m
 - **Series S at 2560x1440.** Series S with `VICTORY_OUTPUT=2560x1440` stops at load: a memory pool of the title's is sized for 1080p. Use Series S at 1920x1080 (scaled by the window) or Series X.
 - **`VICTORY_LAZY_CARD=1` is broken**: ground and buildings go missing or black. Off by default.
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
+- **Native programs** (`VICTORY_NATIVE_COMPUTE=1`): 606 of the title's compute programs, whole families only. Upstream reports stray particles away from the camera and objects fading near the player with them; one family that broke a character's face is left out of the list.
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
 
 ## Patches
@@ -123,6 +130,7 @@ Every change carried here keeps its author in git; ported commits name their sou
 - #2 by **PRBC**: `victory warm` does not count pipelines the host refuses as missing.
 
 **Other ports**
+- **lobomfz** ([VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) 2773fdfa6 to cd811c1b5) and the P.4 work it carries (a private project's translator and helpers, its 606-program play list): the rewritten shader translator and the native programs (device methods 0x218 and 0x1c8). Its defaults that change output are off here.
 - **v.victory** (Radicle `rad:z3wr7L98eUk2TF6PzAKFBSrsFJPg9`): `VICTORY_LEGACY_UI`, from trustno1-coder/VIctory-NVIDIA 01e35e4 and 0c0d466.
 - **Some1sm** ([Some1sm/clankerVI](https://github.com/Some1sm/clankerVI)): `VICTORY_BVH_INPUT_SKIP`, from ZigZagBoi1/ScarlettPort #399.
 - **Daniel** ([dfmbrollins](https://github.com/dfmbrollins/victory-linux-nvidia)): `VICTORY_WIDE_WORKERS`.
