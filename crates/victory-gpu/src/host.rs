@@ -10224,6 +10224,22 @@ impl Meter {
                         per(sp::RESET + 6),
                     );
                 }
+                let native =
+                    [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
+                let graphics =
+                    [0, 1, 2].map(|i| crate::device::NATIVE_GRAPHICS[i].load(Ordering::Relaxed));
+                if native.iter().chain(&graphics).any(|&n| n > 0) {
+                    tracing::info!(
+                        target: "stats",
+                        compute_made = native[0],
+                        compute_refused = native[1],
+                        compute_without = native[2],
+                        graphics_started = graphics[0],
+                        graphics_refused = graphics[1],
+                        graphics_without = graphics[2],
+                        "native_pipelines"
+                    );
+                }
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

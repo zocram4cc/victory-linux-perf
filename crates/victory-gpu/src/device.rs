@@ -400,7 +400,320 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     if let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO_DUMP") {
         dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
     }
+    #[cfg(windows)]
+    if SLOT == 0x1c8
+        && native_graphics_probe()
+        && let Some(key) = native_graphics_key(desc as usize)
+        && native_graphics_listed(key)
+    {
+        return crate::pipeline::create_probe(key, _iid, out);
+    }
+    #[cfg(windows)]
+    if SLOT == 0x1c8
+        && native_graphics_on()
+        && let Some(key) = native_graphics_key(desc as usize)
+        && native_graphics_listed(key)
+    {
+        return native_graphics(desc as usize, key, _iid, out);
+    }
+    #[cfg(windows)]
+    if SLOT == 0x218 && native_compute_on() && calls <= native_compute_max() {
+        if let Some((a, b)) = std::env::var("VICTORY_NATIVE_COMPUTE_LOG")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+            })
+            && (a..=b).contains(&calls)
+        {
+            let mut w = [0u8; 0x30];
+            if crate::host::read_into(desc as *const u8, &mut w) {
+                let code = u64::from_le_bytes(w[0x28..0x30].try_into().unwrap_or([0; 8]));
+                tracing::info!(
+                    call = calls,
+                    code = format_args!("{code:016x}"),
+                    "P.4: 0x218 call"
+                );
+            }
+        }
+        if std::env::var_os("VICTORY_NATIVE_ROOT_LOG").is_some() {
+            let (root, code) = unsafe { (*(desc as *const usize), *(desc as *const u64).add(5)) };
+            if let Some(blob) = crate::root::blob(root as This) {
+                let (flags, params) = crate::root::blob_flags(blob).unwrap_or((u32::MAX, 0));
+                tracing::info!(
+                    flags = format_args!("{flags:#x}"),
+                    params,
+                    "P.4 root signature of program {code:016x}"
+                );
+            }
+        }
+        if native_compute_skipped(desc as usize) {
+            return E_NOTIMPL;
+        }
+        if let Some(container) = native_compute(desc as usize) {
+            let translates =
+                std::panic::catch_unwind(|| victory_shader::emit::translate(&container).is_ok());
+            if !matches!(translates, Ok(true)) {
+                NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
+                return E_NOTIMPL;
+            }
+            let hr = crate::pipeline::create_compute_from(&container, _iid, out);
+            if hr >= 0 && !out.is_null() && std::env::var_os("VICTORY_NATIVE_DESC_TRACE").is_some()
+            {
+                let code = unsafe { *(desc as *const u64).add(5) };
+                tracing::info!(
+                    pipeline = format_args!("{:#x}", unsafe { *out } as usize),
+                    "P.4 made program {code:016x}"
+                );
+            }
+            NATIVE_COMPUTE[usize::from(hr < 0)].fetch_add(1, Ordering::Relaxed);
+            if NATIVE_COMPUTE[0].load(Ordering::Relaxed) == 1 && hr >= 0 {
+                tracing::info!(
+                    "P.4: a 0x218 compute pipeline made from its pieces (VICTORY_NATIVE_COMPUTE)"
+                );
+            }
+            return hr;
+        }
+        NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
+    }
     E_NOTIMPL
+}
+
+pub(crate) static NATIVE_COMPUTE: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+fn native_compute_max() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_COMPUTE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u32::MAX)
+    })
+}
+
+#[cfg(windows)]
+fn native_compute_skipped(desc: usize) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_COMPUTE_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+            .collect()
+    });
+    static ONLY: std::sync::OnceLock<Option<(Vec<u64>, Vec<u32>)>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_NATIVE_COMPUTE_ONLY")?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let (mut codes, mut hashes) = (Vec::new(), Vec::new());
+        for line in text.lines().map(str::trim) {
+            if let Some(h) = line.strip_prefix("h:") {
+                hashes.extend(u32::from_str_radix(h.trim(), 16).ok());
+            } else {
+                codes.extend(u64::from_str_radix(line.trim_start_matches("0x"), 16).ok());
+            }
+        }
+        Some((codes, hashes))
+    });
+    if skip.is_empty() && only.is_none() {
+        return false;
+    }
+    let mut w = [0u8; 0x30];
+    if !crate::host::read_into(desc as *const u8, &mut w) {
+        return true;
+    }
+    let code = u64::from_le_bytes(w[0x28..0x30].try_into().unwrap_or([0; 8]));
+    if skip.contains(&code) {
+        return true;
+    }
+    let Some((codes, hashes)) = only.as_ref() else {
+        return false;
+    };
+    if codes.contains(&code) {
+        return false;
+    }
+    if !hashes.is_empty() {
+        let at = u64::from_le_bytes(w[0x18..0x20].try_into().unwrap_or([0; 8]));
+        let mut h = [0u8; 4];
+        if at != 0
+            && crate::host::read_into(at as *const u8, &mut h)
+            && hashes.contains(&u32::from_le_bytes(h))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn native_graphics_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "1"))
+}
+
+pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+#[cfg(windows)]
+fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
+    use std::sync::atomic::Ordering;
+    use victory_shader::native::GraphicsPieces;
+    let without = || {
+        NATIVE_GRAPHICS[2].fetch_add(1, Ordering::Relaxed);
+        E_NOTIMPL
+    };
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
+            .then_some(b)
+    };
+    let Some(d) = read(desc, 0x88) else {
+        return without();
+    };
+    let w =
+        |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
+    let Some(header) = read(w(1), w(2)) else {
+        return without();
+    };
+    let stage = |i: usize| Some((read(w(i), w(i + 1))?, read(w(i + 2), w(i + 3))?));
+    let (ps, vs, prim) = (stage(5), stage(9), stage(13));
+    fn view(s: &Option<(Vec<u8>, Vec<u8>)>) -> Option<GraphicsPieces<'_>> {
+        s.as_ref().map(|(code, meta)| GraphicsPieces { code, meta })
+    }
+    let flags = crate::root::blob(w(0) as This)
+        .and_then(crate::root::blob_flags)
+        .map(|(f, _)| f);
+    let Ok((vertex, pixel)) =
+        victory_shader::native::graphics_stages(&header, flags, view(&ps), view(&vs), view(&prim))
+    else {
+        return without();
+    };
+    let Ok(state) = victory_shader::native::render_state(&header, prim.is_some()) else {
+        return without();
+    };
+    let Ok(vs) = victory_shader::emit::graphics_container(&vertex) else {
+        return without();
+    };
+    let ps = match pixel.as_ref().map(victory_shader::emit::graphics_container) {
+        Some(Err(_)) => return without(),
+        Some(Ok(c)) => Some(c),
+        None => None,
+    };
+    let hr = crate::pipeline::create_native_graphics(key, &vs, ps.as_deref(), state, iid, out);
+    if hr < 0 {
+        return without();
+    }
+    hr
+}
+
+fn native_graphics_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "probe"))
+}
+
+#[cfg(windows)]
+fn native_graphics_key(desc: usize) -> Option<u64> {
+    let mut d = [0u8; 0x70];
+    if !crate::host::read_into(desc as *const u8, &mut d) {
+        return None;
+    }
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    Some(if w(5) == 0 && w(9) == 0 {
+        w(13)
+    } else {
+        w(5) ^ (w(9) << 1)
+    })
+}
+
+#[cfg(windows)]
+fn native_graphics_listed(key: u64) -> bool {
+    static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        let text =
+            std::fs::read_to_string(std::env::var_os("VICTORY_NATIVE_GRAPHICS_ONLY")?).ok()?;
+        Some(
+            text.lines()
+                .filter_map(|l| {
+                    u64::from_str_radix(
+                        l.trim().trim_start_matches("1c8_").trim_start_matches("0x"),
+                        16,
+                    )
+                    .ok()
+                })
+                .collect(),
+        )
+    });
+    only.as_ref().is_none_or(|o| o.contains(&key))
+}
+
+fn native_compute_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn native_compute(desc: usize) -> Option<Vec<u8>> {
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
+            .then_some(b)
+    };
+    let d = read(desc, 0x48)?;
+    let w =
+        |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
+    let packet = read(w(1), w(2))?;
+    let hash = read(w(3), w(4))?;
+    let code = read(w(5), w(6))?;
+    let meta = read(w(7), w(8))?;
+    if packet.len() != 0x1c || meta.get(0..4) != Some(&0x403u32.to_le_bytes()[..]) {
+        return None;
+    }
+    let flags = crate::root::blob(w(0) as This)
+        .and_then(crate::root::blob_flags)
+        .map(|(f, _)| f.to_le_bytes());
+    let mut pieces: Vec<(u32, &[u8])> = vec![(0, &packet), (1, &hash), (6, &code), (7, &meta)];
+    if let Some(f) = &flags {
+        pieces.push((victory_shader::native::FSPX_ROOT_FLAGS, f));
+    }
+    let mut fspx = vec![0u8; 0x10 + 16 * pieces.len()];
+    let mut table = Vec::new();
+    for &(kind, bytes) in &pieces {
+        while fspx.len() % 16 != 0 {
+            fspx.push(0);
+        }
+        table.push((kind, fspx.len() as u32, bytes.len() as u32));
+        fspx.extend_from_slice(bytes);
+    }
+    let size = fspx.len() as u32;
+    fspx[0..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(pieces.len() as u32).to_le_bytes());
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    for (i, (kind, offset, len)) in table.into_iter().enumerate() {
+        let at = 0x10 + 16 * i;
+        fspx[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        fspx[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+        fspx[at + 8..at + 12].copy_from_slice(&len.to_le_bytes());
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in code.iter().chain(meta.iter()).chain(packet.iter()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let total = 0x24 + 8 + fspx.len();
+    let mut c = Vec::with_capacity(total);
+    c.extend_from_slice(b"DXBC");
+    c.extend_from_slice(&h.to_le_bytes());
+    c.extend_from_slice(&(!h).to_le_bytes());
+    c.extend_from_slice(&1u16.to_le_bytes());
+    c.extend_from_slice(&0u16.to_le_bytes());
+    c.extend_from_slice(&(total as u32).to_le_bytes());
+    c.extend_from_slice(&1u32.to_le_bytes());
+    c.extend_from_slice(&0x24u32.to_le_bytes());
+    c.extend_from_slice(b"ACCC");
+    c.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    c.extend_from_slice(&fspx);
+    Some(c)
 }
 
 #[cfg(windows)]
