@@ -533,7 +533,7 @@ fn half_shift(width: u32) -> u32 {
 /// Of the 16-bit formats only FP16 is lowered: its half is a float that the host's output, an
 /// f32, holds exactly, so the colour buffer receives the same number on both sides whatever the
 /// target's own format. For the four others the value stored depends on the render target's
-/// format, which the translator is not given (`docs/royale/p4-1c8-code.md`).
+/// format, which the translator is not given (upstream's P.4 code notes).
 fn export_format_fits(
     formats: Option<crate::native::ExportFormats>,
     target: Target,
@@ -3659,7 +3659,7 @@ impl<'a> Lower<'a> {
             // Each refused with its own reason. The line stipple coordinate is the one the 0x1c8
             // pixel programs enable without reading it (as a placeholder, as Mesa's ACO does);
             // it is refused only where a value reaches a use, such as `v_fma_mixlo_f16`, which
-            // keeps the high half of its destination (`docs/royale/p4-1c8-code.md`).
+            // keeps the high half of its destination (upstream's P.4 code notes).
             Input::LineStipple => return Val::Missing("the line stipple coordinate"),
             Input::Ancillary => return Val::Missing("the pixel ancillary word"),
             Input::FixedPosition => return self.fixed_position(),
@@ -10636,7 +10636,7 @@ impl<'a> Lower<'a> {
                 // host can tell it: dword 1 as the console's, the address's
                 // bits 32-47 below the stride (public RDNA2 layout). The
                 // stride is the view's own, from the host's word of it.
-                // (datingesp-hash/victory-royale-private#35, ManateeGaming:
+                // (Upstream report:
                 // the address alone here made every `s_bfe_u32 x, d1,
                 // 0xe0010` read 0, and the raw view the program then makes
                 // of the buffer count elements as bytes.)
@@ -15389,7 +15389,7 @@ impl<'a> Lower<'a> {
                 // and omod by `write_i`; op_sel, which these 32-bit sources do not define, here.
                 // (`v_cvt_pknorm_u16_f32` and `v_cvt_pknorm_i16_f32` stay refused: their NaN
                 // result and whether they round the exact product are not established;
-                // docs/royale/p4-1c8-code.md.)
+                // upstream's P.4 code notes.)
                 let Fields::Valu(v) = &inst.fields else {
                     unreachable!()
                 };
@@ -19085,7 +19085,7 @@ mod tests {
             );
         }
         // The two normalising packs (0x368, 0x369) stay refused: their NaN result and their
-        // rounding are not established (docs/royale/p4-1c8-code.md).
+        // rounding are not established (upstream's P.4 code notes).
         for (op, name) in [
             (0x368, "v_cvt_pknorm_i16_f32"),
             (0x369, "v_cvt_pknorm_u16_f32"),
@@ -19609,7 +19609,7 @@ mod tests {
 
     /// What stays refused, each with its own reason: compressed exports to the other four 16-bit
     /// formats (their stored value depends on the render target's own format, which the
-    /// translator is not given: docs/royale/p4-1c8-code.md), without a format (FSSM stage data,
+    /// translator is not given: upstream's P.4 code notes), without a format (FSSM stage data,
     /// `None`), to format 0, to the 32-bit formats and the undefined ones, with an enable mask
     /// other than 0x3, 0xc or 0xf, to a target that is no colour target, and a 32-bit export to
     /// a 16-bit format. A plain export without formats lowers as before.

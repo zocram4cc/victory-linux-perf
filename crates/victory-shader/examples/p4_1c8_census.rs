@@ -5,7 +5,7 @@
 //! interpolation, the forms of buffer, image, LDS and flat instructions, VALU modifiers (SDWA,
 //! DPP, clamp, omod), and, for each compressed export, the instruction that made each dword it
 //! sends. Counts are per stage: pixel (words 5/6), vertex (words 9/10) and primitive shader
-//! (words 13/14, NGG), as `docs/royale/p4-1c8-format.md` maps the description.
+//! (words 13/14, NGG), as upstream's P.4 format notes map the description.
 //!
 //! It counts forms of code, not programs that translate: a 0x1c8 stage cannot be translated
 //! until it can be rebuilt with its stage data. That is helper 2's planned `p4_gfx` harness;

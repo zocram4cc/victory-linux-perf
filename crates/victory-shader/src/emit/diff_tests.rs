@@ -146,7 +146,7 @@ const CASES: &[(&str, &str)] = &[
     // The pixel's position used only as integers, which a GFX10 compiler can read from the
     // fixed-point position (SPI_PS_INPUT_ADDR bit 15) instead of the float one, as Mesa's
     // `nir_opt_frag_coord_to_pixel_coord` does. Whether the console compiler does so for this
-    // HLSL is not known: the title's own programs do it (`docs/royale/p4-1c8-code.md`).
+    // HLSL is not known: the title's own programs do it (upstream's P.4 code notes).
     (
         "pixel position as integers",
         r#"[RootSignature(RS)] float4 ps(V i) : SV_Target {
@@ -312,7 +312,7 @@ const CS_CASES: &[(&str, &str)] = &[
             outb.Store(4 * (d.y * 16 + d.x), old + cnt[2] * 1000);
         }"#,
     ),
-    // P.4 step 27 (docs/royale/p4-shortcuts.md #1): a store of the alpha
+    // P.4 step 27 (upstream's P.4 shortcut notes, #1): a store of the alpha
     // channel alone, which the console compiler makes an image store of
     // mask 0x8 and the translation a read of the texel, the channel
     // replaced, all four written.

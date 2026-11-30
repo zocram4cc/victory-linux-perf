@@ -1,5 +1,5 @@
 //! P.4 harness for device method 0x1c8 (graphics programs), over a dump made with
-//! `VICTORY_NATIVE_PSO_DUMP`. See `docs/royale/p4-1c8-format.md` for the layout.
+//! `VICTORY_NATIVE_PSO_DUMP`. See upstream's P.4 format notes for the layout.
 //!
 //! cargo run --release -p victory-shader --example p4_gfx -- DUMP_DIR [--ok FILE] [-v]
 //! cargo run --release -p victory-shader --example p4_gfx -- DUMP_DIR --fields [--primitive] [--at OFFSET]

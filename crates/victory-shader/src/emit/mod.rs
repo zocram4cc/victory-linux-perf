@@ -418,7 +418,7 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
-/// A container for one stage of a 0x1c8 pipeline (P.4, `docs/royale/p4-1c8-format.md`): the
+/// A container for one stage of a 0x1c8 pipeline (P.4, upstream's format notes): the
 /// signatures, then the stage's FSPX program of version 2 ([`crate::native::graphics_stages`]) as
 /// the `ACCC` part that [`translate`] reads, as 0x218's programs are carried.
 ///

@@ -412,7 +412,7 @@ pub enum RootType {
     /// (D3D's out-of-bounds vertex fetch, D3D 11.3 spec 8.19.2, and what Mesa's RADV and radeonsi
     /// program under the structured check; what the console runtime writes in its own descriptors
     /// is not established). Every such VS (785 of the second dump) also adds s2 to v0 before
-    /// fetching: [`RootType::VertexOffset`]. Census: docs/royale/p4-1c8-format.md, "The vertex
+    /// fetching: [`RootType::VertexOffset`]. Census: upstream's P.4 format notes, "The vertex
     /// buffer table".
     VertexBufferTable,
     /// Ours (P.4, device method 0x1c8): the vertex offset, s2 of every 0x1c8 VS
@@ -855,7 +855,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // 187 of the 2,680 programs and s[n-2] in 59: the fixed rule below got
     // the first kind wrong, and a root-constants record sized by its
     // descriptor dwords (`e[20]`) could cover it (family 0x33cb3490: half of
-    // Jason's house culled, `docs/royale/p4-house-bug.md`).
+    // a building culled, upstream's P.4 notes).
     // User SGPRs a listed table or root descriptor already holds: not the
     // heap (the scan goes on past them: s5 found first hid s6 in
     // `218_0000000f0e77c000`).
@@ -866,7 +866,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         .collect();
     // The title's root signature flags, where the pieces carry them
     // ([`FSPX_ROOT_FLAGS`]): real data, checked against the code over all
-    // 2,680 programs (docs/royale/p4-shortcuts.md, "Heaps from the title's
+    // 2,680 programs (upstream's P.4 notes, "Heaps from the title's
     // root signatures"). The heaps take the last user SGPRs: both indexed
     // (0x400 | 0x800), views in s[n-2] and samplers in s[n-1]; one alone,
     // it in s[n-1].
@@ -968,7 +968,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
 /// The descriptor heaps from the title's root signature flags `f` (0x400 views, 0x800 samplers
 /// indexed directly): they take the last user SGPRs of `user_sgprs`, both indexed views in
 /// s[n-2] and samplers in s[n-1], one alone in s[n-1] (0x218's, docs/p4-native-compute.md; the
-/// 0x1c8 stages', docs/royale/p4-1c8-format.md). A listed table or root descriptor there
+/// 0x1c8 stages', upstream's P.4 format notes). A listed table or root descriptor there
 /// contradicts the flags: refused rather than guessed. Root constants reaching into a heap's SGPR
 /// (records size them by descriptor dwords) end before it.
 fn heaps_from_flags(
@@ -1089,7 +1089,7 @@ fn fspx_records(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Device method 0x1c8: the title's graphics programs (P.4, `docs/royale/p4-1c8-format.md`).
+// Device method 0x1c8: the title's graphics programs (P.4, upstream's format notes).
 //
 // A 0x1c8 description names a pipeline header of register values and, per stage, its code and
 // metadata. [`graphics_stages`] takes them apart into one FSPX program a stage, of a version of
@@ -1146,7 +1146,7 @@ pub mod header {
     /// `SPI_PS_IN_CONTROL.PS_W32_EN`.
     pub const PS_W32: u32 = 1 << 15;
     /// The render state the host pipeline needs (phase A of the layer path,
-    /// docs/royale/p4-1c8-format.md, "The render state"). Proven by a driver's derivation over
+    /// upstream's P.4 format notes, "The render state"). Proven by a driver's derivation over
     /// every target: `CB_BLEND0..7_CONTROL` (+0x0d0, 4 a target), against `SX_MRT0..7_BLEND_OPT`
     /// (+0x100). Decoded by AMD's public field layouts and consistent with D3D12's state, not
     /// otherwise proven: the rest.
@@ -1348,7 +1348,7 @@ pub fn graphics_stages(
 /// The render state of a 0x1c8 pipeline, as its header holds it ([`header`]; 0x54 later in a
 /// primitive-shader pipeline, [`primitive_header::STATE_SHIFT`]): the registers a host pipeline
 /// needs besides the shaders and the formats, which come with the targets bound at draw time.
-/// `docs/royale/p4-1c8-format.md`, "The render state": the blend proven by a driver's derivation,
+/// Upstream's P.4 format notes, "The render state": the blend proven by a driver's derivation,
 /// the others decoded by AMD's public field layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderState {
