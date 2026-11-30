@@ -91,6 +91,150 @@ impl Default for GraphicsState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) targets: Vec<DXGI_FORMAT>,
+    pub(crate) depth: DXGI_FORMAT,
+    pub(crate) samples: u32,
+    pub(crate) topology: u32,
+}
+
+impl GraphicsState {
+    pub(crate) fn from_render_state(r: &victory_shader::native::RenderState, bound: &Bound) -> Result<GraphicsState, &'static str> {
+        let mut g = GraphicsState::default();
+        let factor = |f: u32| -> Result<D3D12_BLEND, &'static str> {
+            Ok(match f {
+                0 => D3D12_BLEND_ZERO,
+                1 => D3D12_BLEND_ONE,
+                2 => D3D12_BLEND_SRC_COLOR,
+                3 => D3D12_BLEND_INV_SRC_COLOR,
+                4 => D3D12_BLEND_SRC_ALPHA,
+                5 => D3D12_BLEND_INV_SRC_ALPHA,
+                6 => D3D12_BLEND_DEST_ALPHA,
+                7 => D3D12_BLEND_INV_DEST_ALPHA,
+                8 => D3D12_BLEND_DEST_COLOR,
+                9 => D3D12_BLEND_INV_DEST_COLOR,
+                10 => D3D12_BLEND_SRC_ALPHA_SAT,
+                13 => D3D12_BLEND_BLEND_FACTOR,
+                14 => D3D12_BLEND_INV_BLEND_FACTOR,
+                15 => D3D12_BLEND_SRC1_COLOR,
+                16 => D3D12_BLEND_INV_SRC1_COLOR,
+                17 => D3D12_BLEND_SRC1_ALPHA,
+                18 => D3D12_BLEND_INV_SRC1_ALPHA,
+                19 => D3D12_BLEND_ALPHA_FACTOR,
+                20 => D3D12_BLEND_INV_ALPHA_FACTOR,
+                _ => return Err("a blend factor with no D3D12 counterpart"),
+            })
+        };
+        let op = |c: u32| -> Result<D3D12_BLEND_OP, &'static str> {
+            Ok(match c {
+                0 => D3D12_BLEND_OP_ADD,
+                1 => D3D12_BLEND_OP_SUBTRACT,
+                2 => D3D12_BLEND_OP_MIN,
+                3 => D3D12_BLEND_OP_MAX,
+                4 => D3D12_BLEND_OP_REV_SUBTRACT,
+                _ => return Err("a blend function with no D3D12 counterpart"),
+            })
+        };
+        if r.color_control >> 4 & 7 != 1 || r.color_control >> 16 & 0xff != 0xcc {
+            return Err("CB_COLOR_CONTROL other than normal with ROP3 copy");
+        }
+        g.blend.IndependentBlendEnable = true.into();
+        for (t, &b) in r.blend.iter().enumerate() {
+            let rt = &mut g.blend.RenderTarget[t];
+            rt.RenderTargetWriteMask = (r.target_mask >> (4 * t) & 0xf) as u8;
+            if b >> 30 & 1 == 0 {
+                continue;
+            }
+            let (sc, comb, dc) = (b & 31, b >> 5 & 7, b >> 8 & 31);
+            let (sa, ca, da) = if b >> 29 & 1 == 1 { (b >> 16 & 31, b >> 21 & 7, b >> 24 & 31) } else { (sc, comb, dc) };
+            rt.BlendEnable = true.into();
+            rt.SrcBlend = factor(sc)?;
+            rt.DestBlend = factor(dc)?;
+            rt.BlendOp = op(comb)?;
+            rt.SrcBlendAlpha = factor(sa)?;
+            rt.DestBlendAlpha = factor(da)?;
+            rt.BlendOpAlpha = op(ca)?;
+        }
+        let mode = r.mode_cntl;
+        g.rasterizer.CullMode = match mode & 3 {
+            0 => D3D12_CULL_MODE_NONE,
+            1 => D3D12_CULL_MODE_FRONT,
+            2 => D3D12_CULL_MODE_BACK,
+            _ => return Err("both faces culled"),
+        };
+        g.rasterizer.FrontCounterClockwise = (mode >> 2 & 1 == 0).into();
+        if mode >> 3 & 3 != 0 {
+            return Err("a polygon mode other than solid");
+        }
+        if r.poly_offset != [0; 3] {
+            return Err("a polygon offset (its units not located)");
+        }
+        if r.clip_cntl >> 26 & 1 != r.clip_cntl >> 27 & 1 {
+            return Err("near and far depth clipping set apart");
+        }
+        g.rasterizer.DepthClipEnable = (r.clip_cntl >> 26 & 1 == 0).into();
+        g.rasterizer.MultisampleEnable = (bound.samples > 1).into();
+        let dc = r.depth_control;
+        if dc >> 3 & 1 == 1 {
+            return Err("a depth bounds test");
+        }
+        let func = |f: u32| D3D12_COMPARISON_FUNC(f as i32 + 1);
+        g.depth.DepthEnable = (dc >> 1 & 1 == 1).into();
+        g.depth.DepthWriteMask = if dc >> 2 & 1 == 1 { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO };
+        g.depth.DepthFunc = func(dc >> 4 & 7);
+        g.depth.StencilEnable = (dc & 1 == 1).into();
+        let stencil_op = |o: u32| -> Result<D3D12_STENCIL_OP, &'static str> {
+            Ok(match o {
+                0 => D3D12_STENCIL_OP_KEEP,
+                1 => D3D12_STENCIL_OP_ZERO,
+                3 => D3D12_STENCIL_OP_REPLACE,
+                5 => D3D12_STENCIL_OP_INCR_SAT,
+                6 => D3D12_STENCIL_OP_DECR_SAT,
+                7 => D3D12_STENCIL_OP_INVERT,
+                8 => D3D12_STENCIL_OP_INCR,
+                9 => D3D12_STENCIL_OP_DECR,
+                _ => return Err("a stencil operation with no D3D12 counterpart"),
+            })
+        };
+        let sc = r.stencil_control;
+        let face = |at: u32, f: u32| -> Result<D3D12_DEPTH_STENCILOP_DESC, &'static str> {
+            Ok(D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: stencil_op(sc >> at & 0xf)?,
+                StencilPassOp: stencil_op(sc >> (at + 4) & 0xf)?,
+                StencilDepthFailOp: stencil_op(sc >> (at + 8) & 0xf)?,
+                StencilFunc: func(f),
+            })
+        };
+        g.depth.FrontFace = face(0, dc >> 8 & 7)?;
+        g.depth.BackFace = if dc >> 7 & 1 == 1 { face(12, dc >> 20 & 7)? } else { g.depth.FrontFace };
+        if r.stencil_ref_mask & !0xff != r.stencil_ref_mask_bf & !0xff {
+            return Err("stencil masks that differ by face");
+        }
+        if g.depth.StencilEnable.as_bool() && r.stencil_ref_mask >> 24 != 1 {
+            return Err("a stencil increment other than 1");
+        }
+        g.depth.StencilReadMask = (r.stencil_ref_mask >> 8) as u8;
+        g.depth.StencilWriteMask = (r.stencil_ref_mask >> 16) as u8;
+        if bound.targets.len() > 8 {
+            return Err("more than eight render targets");
+        }
+        g.targets.NumRenderTargets = bound.targets.len() as u32;
+        for (t, &f) in bound.targets.iter().enumerate() {
+            g.targets.RTFormats[t] = f;
+        }
+        g.depth_format = bound.depth;
+        g.samples = DXGI_SAMPLE_DESC { Count: bound.samples.max(1), Quality: 0 };
+        g.topology = match bound.topology {
+            1 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            2 | 3 | 10 | 11 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+            4 | 5 | 12 | 13 | 17 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            _ => return Err("a topology of another type"),
+        };
+        Ok(g)
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(

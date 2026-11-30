@@ -72,6 +72,13 @@ impl Pending {
         }
     }
 
+    pub(crate) fn without_host() -> Pending {
+        let p = Pending::new(Vec::new(), None);
+        let _ = p.made.set(None);
+        p.used.store(true, Ordering::Relaxed);
+        p
+    }
+
     pub(super) fn key(&self) -> &str {
         &self.key
     }
