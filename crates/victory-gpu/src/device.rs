@@ -350,16 +350,15 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// pipeline, silently. The calls fail with `out` null unless the native
+/// switches answer them (see [`native`]); the first ones log the
+/// description's words and what its first word points at.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -368,6 +367,14 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO_DUMP") {
+        dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
+    }
+    #[cfg(windows)]
+    if let Some(hr) = native(SLOT, desc as usize, calls, iid, out) {
+        return hr;
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
@@ -396,92 +403,68 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
-    #[cfg(windows)]
-    if let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO_DUMP") {
-        dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
-    }
-    #[cfg(windows)]
-    if SLOT == 0x1c8
-        && native_graphics_probe()
-        && let Some(key) = native_graphics_key(desc as usize)
-        && native_graphics_listed(key)
-    {
-        return crate::pipeline::create_probe(key, _iid, out);
-    }
-    #[cfg(windows)]
-    if SLOT == 0x1c8
-        && native_graphics_on()
-        && let Some(key) = native_graphics_key(desc as usize)
-        && native_graphics_listed(key)
-    {
-        return native_graphics(desc as usize, key, _iid, out);
-    }
-    #[cfg(windows)]
-    if SLOT == 0x218 && native_compute_on() && calls <= native_compute_max() {
-        if let Some((a, b)) = std::env::var("VICTORY_NATIVE_COMPUTE_LOG")
-            .ok()
-            .and_then(|v| {
-                let (a, b) = v.split_once('-')?;
-                Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
-            })
-            && (a..=b).contains(&calls)
-        {
-            let mut w = [0u8; 0x30];
-            if crate::host::read_into(desc as *const u8, &mut w) {
-                let code = u64::from_le_bytes(w[0x28..0x30].try_into().unwrap_or([0; 8]));
-                tracing::info!(
-                    call = calls,
-                    code = format_args!("{code:016x}"),
-                    "P.4: 0x218 call"
-                );
-            }
-        }
-        if std::env::var_os("VICTORY_NATIVE_ROOT_LOG").is_some() {
-            let (root, code) = unsafe { (*(desc as *const usize), *(desc as *const u64).add(5)) };
-            if let Some(blob) = crate::root::blob(root as This) {
-                let (flags, params) = crate::root::blob_flags(blob).unwrap_or((u32::MAX, 0));
-                tracing::info!(
-                    flags = format_args!("{flags:#x}"),
-                    params,
-                    "P.4 root signature of program {code:016x}"
-                );
-            }
-        }
-        if native_compute_skipped(desc as usize) {
-            return E_NOTIMPL;
-        }
-        if let Some(container) = native_compute(desc as usize) {
-            let translates =
-                std::panic::catch_unwind(|| victory_shader::emit::translate(&container).is_ok());
-            if !matches!(translates, Ok(true)) {
-                NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
-                return E_NOTIMPL;
-            }
-            let hr = crate::pipeline::create_compute_from(&container, _iid, out);
-            if hr >= 0 && !out.is_null() && std::env::var_os("VICTORY_NATIVE_DESC_TRACE").is_some()
-            {
-                let code = unsafe { *(desc as *const u64).add(5) };
-                tracing::info!(
-                    pipeline = format_args!("{:#x}", unsafe { *out } as usize),
-                    "P.4 made program {code:016x}"
-                );
-            }
-            NATIVE_COMPUTE[usize::from(hr < 0)].fetch_add(1, Ordering::Relaxed);
-            if NATIVE_COMPUTE[0].load(Ordering::Relaxed) == 1 && hr >= 0 {
-                tracing::info!(
-                    "P.4: a 0x218 compute pipeline made from its pieces (VICTORY_NATIVE_COMPUTE)"
-                );
-            }
-            return hr;
-        }
-        NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
-    }
     E_NOTIMPL
 }
 
+/// 0x218 pipelines: made from their pieces, refused (among them those that do
+/// not translate), and not tried (the frame line).
+#[cfg(windows)]
 pub(crate) static NATIVE_COMPUTE: [std::sync::atomic::AtomicU32; 3] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 
+/// 0x1c8 pipelines: started, refused, and not made (the frame line).
+#[cfg(windows)]
+pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// Native pipelines: the title's own 0x218 and 0x1c8 programs made through the
+/// translator, Windows only. Off unless `VICTORY_NATIVE_COMPUTE=1` (0x218), or
+/// `VICTORY_NATIVE_GRAPHICS` is `1` (0x1c8) or `probe` (logs the states the
+/// pipelines are drawn in). `..._ONLY` names a list file of the programs that
+/// may be native (unreadable: none is), `VICTORY_NATIVE_COMPUTE_SKIP` the
+/// codes that may not, `VICTORY_NATIVE_COMPUTE_MAX` the number of 0x218 calls
+/// answered, `VICTORY_NATIVE_COMPUTE_LOG=a-b` logs the codes of calls a to b,
+/// and `VICTORY_NATIVE_ROOT_LOG` and `VICTORY_NATIVE_DESC_TRACE` log the root
+/// signatures and the pipelines made.
+///
+/// The native answer to device method `slot` (0x1c8 or 0x218) for the
+/// description at `desc`, while its switch is on: the pipeline, or the probe
+/// when `VICTORY_NATIVE_GRAPHICS=probe`. `None`: the title goes without it.
+#[cfg(windows)]
+fn native(
+    slot: usize,
+    desc: usize,
+    calls: u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> Option<HRESULT> {
+    let hr = match slot {
+        0x1c8 if native_graphics_probe() || native_graphics_on() => {
+            let key = native_graphics_key(desc)?;
+            if !native_graphics_listed(key) {
+                return None;
+            }
+            if native_graphics_probe() {
+                crate::pipeline::create_probe(key, iid, out)
+            } else {
+                native_graphics(desc, key, iid, out)
+            }
+        }
+        0x218 if native_compute_on() && calls <= native_compute_max() => {
+            native_compute_call(desc, calls, iid, out)
+        }
+        _ => return None,
+    };
+    (hr >= 0).then_some(hr)
+}
+
+#[cfg(windows)]
+fn native_compute_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
 fn native_compute_max() -> u32 {
     static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
@@ -493,7 +476,104 @@ fn native_compute_max() -> u32 {
 }
 
 #[cfg(windows)]
-fn native_compute_skipped(desc: usize) -> bool {
+fn native_graphics_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn native_graphics_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "probe"))
+}
+
+/// `n` bytes of the title's memory at `at` (at most 1 MiB), if they are readable.
+#[cfg(windows)]
+fn title_bytes(at: usize, n: usize) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
+        .then_some(b)
+}
+
+/// The text of the list file a switch names, `None` if the switch is unset. A
+/// file that cannot be read is an error, and an empty list: no program is on it.
+#[cfg(windows)]
+fn list_file(switch: &str) -> Option<String> {
+    let path = std::env::var_os(switch)?;
+    Some(std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        tracing::error!(
+            switch,
+            path = %path.to_string_lossy(),
+            error = %e,
+            "the list of programs cannot be read: no program is on it"
+        );
+        String::new()
+    }))
+}
+
+/// Device method 0x218 with `VICTORY_NATIVE_COMPUTE=1`: the program made from
+/// its pieces, or E_NOTIMPL.
+#[cfg(windows)]
+fn native_compute_call(desc: usize, calls: u32, iid: *const Iid, out: *mut This) -> HRESULT {
+    use std::sync::atomic::Ordering;
+    let Some(d) = title_bytes(desc, 0x30) else {
+        return E_NOTIMPL;
+    };
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    let (root, code) = (w(0), w(5));
+    if let Some((a, b)) = std::env::var("VICTORY_NATIVE_COMPUTE_LOG")
+        .ok()
+        .and_then(|v| {
+            let (a, b) = v.split_once('-')?;
+            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        })
+        && (a..=b).contains(&calls)
+    {
+        tracing::info!(
+            call = calls,
+            code = format_args!("{code:016x}"),
+            "P.4: 0x218 call"
+        );
+    }
+    if std::env::var_os("VICTORY_NATIVE_ROOT_LOG").is_some()
+        && let Some(blob) = crate::root::blob(root as This)
+    {
+        let (flags, params) = crate::root::blob_flags(blob).unwrap_or((u32::MAX, 0));
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            params,
+            "P.4 root signature of program {code:016x}"
+        );
+    }
+    if native_compute_skipped(code, w(3)) {
+        return E_NOTIMPL;
+    }
+    let Some(container) = native_compute(desc) else {
+        NATIVE_COMPUTE[2].fetch_add(1, Ordering::Relaxed);
+        return E_NOTIMPL;
+    };
+    let hr = crate::pipeline::create_compute_from(&container, iid, out);
+    if hr >= 0 && std::env::var_os("VICTORY_NATIVE_DESC_TRACE").is_some() {
+        // SAFETY: the creation returned success, so `out` holds the pipeline.
+        let made = unsafe { *out } as usize;
+        tracing::info!(
+            pipeline = format_args!("{made:#x}"),
+            "P.4 made program {code:016x}"
+        );
+    }
+    NATIVE_COMPUTE[usize::from(hr < 0)].fetch_add(1, Ordering::Relaxed);
+    if hr >= 0 && NATIVE_COMPUTE[0].load(Ordering::Relaxed) == 1 {
+        tracing::info!(
+            "P.4: a 0x218 compute pipeline made from its pieces (VICTORY_NATIVE_COMPUTE)"
+        );
+    }
+    hr
+}
+
+/// Whether the program with this code (its hash record at `hash_at`) is kept
+/// off the native path by `VICTORY_NATIVE_COMPUTE_SKIP` or `_ONLY`.
+#[cfg(windows)]
+fn native_compute_skipped(code: u64, hash_at: u64) -> bool {
     static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let skip = SKIP.get_or_init(|| {
         std::env::var("VICTORY_NATIVE_COMPUTE_SKIP")
@@ -504,8 +584,7 @@ fn native_compute_skipped(desc: usize) -> bool {
     });
     static ONLY: std::sync::OnceLock<Option<(Vec<u64>, Vec<u32>)>> = std::sync::OnceLock::new();
     let only = ONLY.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_NATIVE_COMPUTE_ONLY")?;
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = list_file("VICTORY_NATIVE_COMPUTE_ONLY")?;
         let (mut codes, mut hashes) = (Vec::new(), Vec::new());
         for line in text.lines().map(str::trim) {
             if let Some(h) = line.strip_prefix("h:") {
@@ -516,14 +595,6 @@ fn native_compute_skipped(desc: usize) -> bool {
         }
         Some((codes, hashes))
     });
-    if skip.is_empty() && only.is_none() {
-        return false;
-    }
-    let mut w = [0u8; 0x30];
-    if !crate::host::read_into(desc as *const u8, &mut w) {
-        return true;
-    }
-    let code = u64::from_le_bytes(w[0x28..0x30].try_into().unwrap_or([0; 8]));
     if skip.contains(&code) {
         return true;
     }
@@ -533,11 +604,9 @@ fn native_compute_skipped(desc: usize) -> bool {
     if codes.contains(&code) {
         return false;
     }
-    if !hashes.is_empty() {
-        let at = u64::from_le_bytes(w[0x18..0x20].try_into().unwrap_or([0; 8]));
+    if !hashes.is_empty() && hash_at != 0 {
         let mut h = [0u8; 4];
-        if at != 0
-            && crate::host::read_into(at as *const u8, &mut h)
+        if crate::host::read_into(hash_at as *const u8, &mut h)
             && hashes.contains(&u32::from_le_bytes(h))
         {
             return false;
@@ -546,14 +615,8 @@ fn native_compute_skipped(desc: usize) -> bool {
     true
 }
 
-fn native_graphics_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "1"))
-}
-
-pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
-
+/// Device method 0x1c8 with `VICTORY_NATIVE_GRAPHICS=1`: the pipeline made from
+/// the title's graphics programs and their state, or E_NOTIMPL.
 #[cfg(windows)]
 fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
     use std::sync::atomic::Ordering;
@@ -562,20 +625,20 @@ fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HR
         NATIVE_GRAPHICS[2].fetch_add(1, Ordering::Relaxed);
         E_NOTIMPL
     };
-    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
-        let mut b = vec![0u8; n];
-        (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
-            .then_some(b)
-    };
-    let Some(d) = read(desc, 0x88) else {
+    let Some(d) = title_bytes(desc, 0x88) else {
         return without();
     };
     let w =
         |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
-    let Some(header) = read(w(1), w(2)) else {
+    let Some(header) = title_bytes(w(1), w(2)) else {
         return without();
     };
-    let stage = |i: usize| Some((read(w(i), w(i + 1))?, read(w(i + 2), w(i + 3))?));
+    let stage = |i: usize| {
+        Some((
+            title_bytes(w(i), w(i + 1))?,
+            title_bytes(w(i + 2), w(i + 3))?,
+        ))
+    };
     let (ps, vs, prim) = (stage(5), stage(9), stage(13));
     fn view(s: &Option<(Vec<u8>, Vec<u8>)>) -> Option<GraphicsPieces<'_>> {
         s.as_ref().map(|(code, meta)| GraphicsPieces { code, meta })
@@ -606,17 +669,11 @@ fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HR
     hr
 }
 
-fn native_graphics_probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "probe"))
-}
-
+/// The key a 0x1c8 description is listed under (`VICTORY_NATIVE_GRAPHICS_ONLY`)
+/// and logged as `1c8_<key>`.
 #[cfg(windows)]
 fn native_graphics_key(desc: usize) -> Option<u64> {
-    let mut d = [0u8; 0x70];
-    if !crate::host::read_into(desc as *const u8, &mut d) {
-        return None;
-    }
+    let d = title_bytes(desc, 0x70)?;
     let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
     Some(if w(5) == 0 && w(9) == 0 {
         w(13)
@@ -630,8 +687,7 @@ fn native_graphics_listed(key: u64) -> bool {
     static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> =
         std::sync::OnceLock::new();
     let only = ONLY.get_or_init(|| {
-        let text =
-            std::fs::read_to_string(std::env::var_os("VICTORY_NATIVE_GRAPHICS_ONLY")?).ok()?;
+        let text = list_file("VICTORY_NATIVE_GRAPHICS_ONLY")?;
         Some(
             text.lines()
                 .filter_map(|l| {
@@ -647,25 +703,18 @@ fn native_graphics_listed(key: u64) -> bool {
     only.as_ref().is_none_or(|o| o.contains(&key))
 }
 
-fn native_compute_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_COMPUTE").is_some_and(|v| v == "1"))
-}
-
+/// The DXBC container of a 0x218 description's pieces: an FSPX program of the
+/// packet, hash, code and metadata, with the root signature's flags where it has
+/// them. None if the description is not one of ours to make.
 #[cfg(windows)]
 fn native_compute(desc: usize) -> Option<Vec<u8>> {
-    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
-        let mut b = vec![0u8; n];
-        (at != 0 && n > 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b))
-            .then_some(b)
-    };
-    let d = read(desc, 0x48)?;
+    let d = title_bytes(desc, 0x48)?;
     let w =
         |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
-    let packet = read(w(1), w(2))?;
-    let hash = read(w(3), w(4))?;
-    let code = read(w(5), w(6))?;
-    let meta = read(w(7), w(8))?;
+    let packet = title_bytes(w(1), w(2))?;
+    let hash = title_bytes(w(3), w(4))?;
+    let code = title_bytes(w(5), w(6))?;
+    let meta = title_bytes(w(7), w(8))?;
     if packet.len() != 0x1c || meta.get(0..4) != Some(&0x403u32.to_le_bytes()[..]) {
         return None;
     }
@@ -721,11 +770,7 @@ fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
     use std::collections::HashSet;
     use std::sync::Mutex;
     static SEEN: Mutex<Option<HashSet<(usize, u64)>>> = Mutex::new(None);
-    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
-        let mut b = vec![0u8; n];
-        (at != 0 && n <= 1 << 20 && crate::host::read_into(at as *const u8, &mut b)).then_some(b)
-    };
-    let Some(d) = read(desc, 0x100) else {
+    let Some(d) = title_bytes(desc, 0x100) else {
         return;
     };
     let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
@@ -746,7 +791,7 @@ fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
     let sub = dir.join(format!("{slot:x}_{key:016x}"));
     let _ = std::fs::create_dir_all(&sub);
     let _ = std::fs::write(sub.join("desc.bin"), &d);
-    if let Some(r) = read(w(0) as usize, 0x80) {
+    if let Some(r) = title_bytes(w(0) as usize, 0x80) {
         let _ = std::fs::write(sub.join("root.bin"), r);
         if let Some(blob) = crate::root::blob(w(0) as This) {
             let _ = std::fs::write(sub.join("rts0.bin"), blob);
@@ -758,17 +803,14 @@ fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
         &[1, 3, 5, 7, 9, 11, 13, 15]
     };
     for &i in pairs {
-        let (at, size) = (w(i) as usize, w(i + 1) as usize);
-        if at == 0 || size == 0 || size > 1 << 20 {
-            continue;
-        }
-        if let Some(b) = read(at, size) {
+        let size = w(i + 1) as usize;
+        if let Some(b) = title_bytes(w(i) as usize, size) {
             let _ = std::fs::write(sub.join(format!("w{i}_{size:x}.bin")), b);
         }
     }
     if slot == 0x218 {
         for i in [9usize, 10] {
-            if let Some(b) = read(w(i) as usize, 0x100) {
+            if let Some(b) = title_bytes(w(i) as usize, 0x100) {
                 let _ = std::fs::write(sub.join(format!("p{i}.bin")), b);
             }
         }
