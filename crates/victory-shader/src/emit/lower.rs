@@ -101,15 +101,48 @@ const IMAGE_DWORD1_BEYOND_WIDTH: Why = "an image descriptor's dword 1 read beyon
 const IMAGE_SIZE_UNGUARDED: Why =
     "an image descriptor's size dwords used without its null-view test";
 
-/// `VICTORY_D1_LOOSE=0` turns it off (**not exact**, on by default; `p4-shortcuts.md`): a synthesized
-/// image dword 1 read in a way [`Lower::d1_reads`] does not prove is taken as before #31,
-/// with the synthesized value, instead of refused. The console's format code (bits 20-28)
-/// and address bits (0-7) are not in that value, so a read of them may differ from the
-/// console's. Kept for play while the exact format code is built
-/// (`docs/royale/runtime-refusals.md`): without it the title's skin shaders are refused.
-fn d1_loose() -> bool {
+/// `VICTORY_NULL_VIEW=1` (off by default: an image descriptor is synthesized as before card
+/// #31): a bound view's dword 1 gets a format mark and a null view's synthesized dwords are 0.
+/// With it, a synthesized dword 1 read in a way [`Lower::d1_reads`] does not prove is refused
+/// unless [`d1_loose`].
+pub fn null_view() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envs::var_os("VICTORY_D1_LOOSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_D1_LOOSE=1` (**not exact**, off by default, and only with [`null_view`];
+/// `p4-shortcuts.md`): a synthesized image dword 1 read in a way [`Lower::d1_reads`] does not
+/// prove is taken as before #31, with the synthesized value, instead of refused. The console's
+/// format code (bits 20-28) and address bits (0-7) are not in that value, so a read of them may
+/// differ from the console's. Without [`null_view`] no such read is refused.
+pub fn d1_loose() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D1_LOOSE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_VIEW_IDENTITY=1` (off by default): a descriptor's dwords 0-1 that are only compared
+/// with other descriptors' get the view's heap slot (`Lower::descriptor_data_part`).
+pub fn view_identity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = VIEW_IDENTITY_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_IDENTITY").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`view_identity`], for its thread only.
+    pub(super) static VIEW_IDENTITY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_PARTIAL_IMAGE_STORES=1` (off by default): an image store of some channels that the
+/// format may have more of is taken, as a read of the texel and a write of all four
+/// (`Lower::image`).
+pub fn partial_image_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_IMAGE_STORES").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_NULL_GUARD_PROOF=1`: require [`Lower::null_guarded`] (card #31, being measured).
@@ -623,6 +656,9 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// IR blocks whose `s_barrier` only fences memory: the title's barriers a thread of the
+    /// group may never reach (`VICTORY_GROUP_SYNC=1`).
+    fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -1430,7 +1466,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
-const MEETING_MODE: u32 = 1 | 8;
+fn meeting_mode() -> u32 {
+    if super::group_sync() == 0 { 8 } else { 1 | 8 }
+}
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
@@ -1504,6 +1542,7 @@ fn lds_meetings(
     // A region that reads and writes LDS is still taken when it only raises flags
     // (`lds_flag_region`): a read that misses the other host wave's write changes nothing
     // the region leaves behind.
+    let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
     for r in (0..n)
         .filter(|&r| reads[r] && writes[r])
         .collect::<Vec<_>>()
@@ -1511,7 +1550,7 @@ fn lds_meetings(
         let blocks: Vec<usize> = (0..n)
             .filter(|&b| !all[b] && find(&mut region, b) == r)
             .collect();
-        if !(lds_flag_region(p, st, &blocks)) {
+        if !(flags_on && lds_flag_region(p, st, &blocks)) {
             return None;
         }
     }
@@ -1964,20 +2003,34 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 /// `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
 /// the last place of a result that is not exact is then one lower than the console's).
-/// Only in tests so far: it is exact but untried in a game run, and adds instructions to
-/// every such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
+/// Off by default (`VICTORY_F16_NEAREST=1`): it is exact but untried in a game run, and adds
+/// instructions to every such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
 fn f16_nearest_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_F16_NEAREST.get() {
         return on;
     }
-    false
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
+/// ([`super::own_bits`]).
+fn own_bits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_RAW_TYPED_LOADS=0`: typed buffer loads are not read as raw halves or integers.
+pub fn raw_typed_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_TYPED_LOADS").is_none_or(|v| v != "0"))
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -2310,7 +2363,8 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
-        let raw_typed_loads = (super::shader::raw_views() != 0 || super::shader::records() != 0)
+        let raw_typed_loads = raw_typed_loads()
+            && (super::shader::raw_views() != 0 || super::shader::records() != 0)
             && x.native.stage == HwStage::Cs
             && writes_uavs
             && insts().any(|i| i.name() == "s_barrier")
@@ -2483,6 +2537,40 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // The title's barriers a thread of the group may never reach, which
+        // leaves the others waiting on the host: those in blocks some lanes
+        // do not run, and all of them in a program with a loop closed by a
+        // plain jump (a lane still in it at the iteration limit leaves the
+        // program there, `abort_block`).
+        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            let mut place = vec![usize::MAX; p.blocks.len()];
+            for (n, &b) in order.iter().enumerate() {
+                place[b] = n;
+            }
+            let back = |from: usize, to: usize| {
+                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+                at(from) != usize::MAX && at(to) <= at(from)
+            };
+            let cut_short = x
+                .st
+                .exits
+                .iter()
+                .enumerate()
+                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+            let all = all_lane_blocks(x.st);
+            (0..p.blocks.len())
+                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                .filter(|&b| {
+                    cut_short
+                        || all
+                            .as_ref()
+                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2577,7 +2665,9 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() {
+                if FIRST_HALF_PAIRS.get()
+                    && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0")
+                {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -2618,8 +2708,8 @@ impl<'a> Lower<'a> {
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
-                Some((_, false, _)) if !LOCAL_WAVES.get() => {
-                    super::own_bits::find(p, x.st, crate::envs::var_os("VICTORY_WAVE_WHY").is_some())
+                Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
+                    super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
                 }
                 _ => Default::default(),
             },
@@ -2632,6 +2722,7 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             flat: None,
+            fence_only,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3268,7 +3359,9 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
-        self.halves_only = self.places_read_as_halves();
+        if raw_typed_loads() {
+            self.halves_only = self.places_read_as_halves();
+        }
         if counted {
             self.maybe_partial_wave = true;
             // Before anything else, so that wave counts, reads of the first
@@ -5934,7 +6027,7 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour
+    /// `VICTORY_NAN_GUARD=1` (off by default): a float a pixel program exports to a colour
     /// target, or a store writes to a typed image or buffer, with NaN made 0 and an infinity
     /// ±65504, so one bad pixel does not stay in a history the title blends into each frame.
     /// `strict` (float targets): every NaN. Otherwise only the NaNs the GPU makes (0x7FC00000,
@@ -5942,8 +6035,7 @@ impl<'a> Lower<'a> {
     /// other NaN patterns are common integers.
     // shortcut: raw buffer stores are left as they are (no type to go by).
     fn nan_guard(&mut self, f: V, strict: bool) -> V {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
+        if !super::nan_guard_on() {
             return f;
         }
         let c = self.cur;
@@ -6278,7 +6370,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
-        let mode = self.s.m.i32(MEETING_MODE);
+        let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s
             .op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -6928,8 +7020,8 @@ impl<'a> Lower<'a> {
             // shortcut: outputs past the cap even at the lane count are
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
-            // Experiment: they are refused.
-            if !fits(mesh) && false {
+            // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
+            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -7129,7 +7221,7 @@ impl<'a> Lower<'a> {
     /// along every triangle's edges (upstream #908, the fix of #1733 for this tree's form).
     fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
         let (first, any) = self.first_live_lane(x, guard);
-        if !self.s.pixel {
+        if !self.s.pixel || !super::helper_own() {
             return (first, any);
         }
         let helper = self.helper_lane();
@@ -7752,7 +7844,7 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(MEETING_MODE);
+            let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s
                 .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -7778,6 +7870,12 @@ impl<'a> Lower<'a> {
                 let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
+                let waits = match super::group_sync() {
+                    0 => false,
+                    1 => !self.fence_only.contains(&b),
+                    _ => true,
+                };
+                let mode = if waits { mode } else { mode & !1 };
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -7975,7 +8073,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
-        let mode = self.s.m.i32(MEETING_MODE);
+        let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s
             .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -9915,7 +10013,8 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(other));
             // (Renderer port 5: the twin of a constant buffer's slot is a
             // raw view of its bytes, read as one.)
-            let as_raw = super::shader::records() != 0 || super::shader::raw_views() != 0;
+            let as_raw = super::shader::records() != 0
+                || super::shader::constants_raw() && super::shader::raw_views() != 0;
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -10466,13 +10565,9 @@ impl<'a> Lower<'a> {
                 // = 0. Its other dwords: 0, and no read of them is taken for a null
                 // view unless proven to pass only through that view's null test
                 // ([`Lower::null_guarded`]): the console's are not known.
-                // `VICTORY_NULL_VIEW=0` (diagnosis only): the synthesis before card #31's
-                // null view, to tell in game whether a fault comes from it.
-                static NULL_VIEW_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let off = *NULL_VIEW_OFF.get_or_init(|| {
-                    crate::envs::var_os("VICTORY_NULL_VIEW").is_some_and(|v| v == "0")
-                });
-                let (d1, d2, d3, depth) = if off {
+                // `VICTORY_NULL_VIEW=1`: card #31's null view; without it the synthesis
+                // before it.
+                let (d1, d2, d3, depth) = if !null_view() {
                     (d1, d2, d3, depth)
                 } else {
                     let zero = k(self, 0);
@@ -10587,8 +10682,8 @@ impl<'a> Lower<'a> {
         // one texture compare unequal: a waterfall loop then takes one more
         // pass, a change test reloads; both still right). Proven per use
         // ([`Self::compare_only`]), never assumed.
-        // `VICTORY_VIEW_IDENTITY=0` leaves them without value, as before.
-        let identity_on = !crate::envs::var_os("VICTORY_VIEW_IDENTITY").is_some_and(|v| v == "0");
+        // `VICTORY_VIEW_IDENTITY=1` gives them a value; without it they stay without, as before.
+        let identity_on = view_identity();
         let view_heap_site = self.is_view_heap_load(site);
         let mut identity: Option<Option<V>> = None;
         let mut nulls: Vec<(Value, bool)> = Vec::new();
@@ -10615,7 +10710,10 @@ impl<'a> Lower<'a> {
                 && image.is_some()
                 && let Some(v) = inst.write(Reg::S(code + k as u8))
             {
-                let Some(found) = self.d1_reads(v).or_else(|| d1_loose().then(Vec::new)) else {
+                let Some(found) = self
+                    .d1_reads(v)
+                    .or_else(|| (d1_loose() || !null_view()).then(Vec::new))
+                else {
                     return Err(IMAGE_DWORD1_BEYOND_WIDTH);
                 };
                 nulls.extend(found);
@@ -11116,7 +11214,7 @@ impl<'a> Lower<'a> {
                 let first = self
                     .s
                     .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
-                d = if self.s.pixel {
+                d = if self.s.pixel && super::helper_own() {
                     let helper = self.helper_lane();
                     self.s.m.select(c, helper, d, first)
                 } else {
@@ -11177,7 +11275,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if !records && super::shader::raw_views() == 0 {
+        if !records && !super::shader::constants_raw() {
             return Ok(None);
         }
         let x = self.x;
@@ -11795,6 +11893,9 @@ impl<'a> Lower<'a> {
         if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
             return None;
         }
+        if std::env::var_os("VICTORY_REC_HOIST").is_some_and(|v| v == "0") {
+            return None;
+        }
         let a = self
             .scalar
             .get(&load)
@@ -12120,6 +12221,9 @@ impl<'a> Lower<'a> {
         let Some(len) = len else {
             return at;
         };
+        if std::env::var_os("VICTORY_REC_BOUNDS").is_some_and(|v| v == "0") {
+            return at;
+        }
         let reach = self.s.m.i32(bytes.max(1) - 1);
         let end = self.s.m.bin(c, Bin::Add, off, reach);
         let inside = self.s.m.cmp(c, pred::IULT, end, len);
@@ -12343,7 +12447,7 @@ impl<'a> Lower<'a> {
 
     /// Whether the typed buffer view `src` names is one of an integer format,
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src, true)? else {
+        let Some(word) = self.slot_word(src, raw_typed_loads())? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -13897,10 +14001,16 @@ impl<'a> Lower<'a> {
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
-                        // shortcut: taking the host wave's own first lane would be
-                        // exact when the value is the same in every lane of
+                        // shortcut: `VICTORY_FIRSTLANE_OWN=1` takes the host wave's own
+                        // first lane, exact when the value is the same in every lane of
                         // the console wave (the ray-tracing builder's scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
+                        static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *OWN.get_or_init(|| {
+                            std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1")
+                        }) {
+                            return int(self, mine);
+                        }
                         need(self.cur_ir);
                         return Err("a first-lane read where not every lane runs");
                     }
@@ -16151,7 +16261,7 @@ impl<'a> Lower<'a> {
             // dispatch, as in those programs (each thread takes one entry of
             // a list of texels); two threads writing different channels of
             // one texel at once could lose one's write.
-            // `VICTORY_PARTIAL_IMAGE_STORES=0` refuses them, as before.
+            // `VICTORY_PARTIAL_IMAGE_STORES=1` takes them; without it they are refused, as before.
             let merge = *dmask != 0xF && !counter && !prefix;
             if merge && crate::envs::var_os("VICTORY_WHY_MERGE").is_some() {
                 eprintln!(
@@ -16159,7 +16269,7 @@ impl<'a> Lower<'a> {
                     inst.machine.offset
                 );
             }
-            if merge && crate::envs::var_os("VICTORY_PARTIAL_IMAGE_STORES").is_some_and(|v| v == "0") {
+            if merge && !partial_image_stores() {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -18408,10 +18518,28 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: such joins are not marked: 40 programs that translate today
-        // would stop by name (vehicle paint pixel shaders at "the first half of
-        // an interpolation", foliage mesh shaders); until those are lowered
-        // they keep drawing with that zero.
+        // shortcut: only with `VICTORY_STRICT_JOINS` set (the offline pack
+        // listing sets it to count them): 40 programs that translate today
+        // stop by name with it (vehicle paint pixel shaders at "the first
+        // half of an interpolation", foliage mesh shaders); until those are
+        // lowered they keep drawing with that zero.
+        static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        let mut work: Vec<Value> = if strict {
+            self.read_phis.iter().copied().collect()
+        } else {
+            Vec::new()
+        };
+        while let Some(v) = work.pop() {
+            let Some(&(b, i)) = self.phi_at.get(&v) else {
+                continue;
+            };
+            for &a in &p.blocks[b].phis[i].args {
+                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                    work.push(a);
+                }
+            }
+        }
         static NO_DEAD_JOINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_dead_joins = *NO_DEAD_JOINS.get_or_init(|| {
             crate::envs::var_os("VICTORY_DEAD_DESCRIPTOR_JOINS").is_some_and(|v| v == "0")
@@ -19396,10 +19524,10 @@ mod tests {
         assert_eq!(stored, [7f32.to_bits(), Y0, Y0, Y0]);
     }
 
-    /// `VICTORY_NAN_GUARD` as the lowering reads it (on unless `0`): with it, a colour
+    /// `VICTORY_NAN_GUARD` as the lowering reads it (off unless `1`): with it, a colour
     /// target's NaN is stored as 0 and an infinity as ±65504 (`Lower::nan_guard`).
     fn nan_guard_on() -> bool {
-        crate::envs::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")
+        crate::emit::nan_guard_on()
     }
 
     /// FP16 compressed exports (`SPI_SHADER_COL_FORMAT` 4): each channel is its half widened
@@ -20268,6 +20396,7 @@ mod tests {
 
     #[test]
     fn dead_descriptor_and_identity_proofs_reject_unsound_cases() {
+        VIEW_IDENTITY_HERE.set(Some(true));
         let lower_wide = |words: &[u32],
                           layout: Vec<RootParam>,
                           used: Vec<UsedResource>,

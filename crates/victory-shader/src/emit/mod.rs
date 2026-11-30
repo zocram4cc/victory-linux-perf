@@ -127,7 +127,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, d1_loose, host_settings, null_view, partial_image_stores,
+    raw_typed_loads, set_host_max_wave, set_host_rdna, set_thread_max_wave, view_identity,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -138,7 +139,7 @@ pub use shader::{
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
+    VIEW_STRIDE_BITS, constants_raw, raw_views, record_places, record_twins, records, set_raw_views,
     set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };
 
@@ -163,6 +164,69 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// Whether a pixel shader's helper lane reads its own value where the console reads the first
+/// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
+/// the shader cache keys on it.
+pub fn helper_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel shader's helper lanes take their quad's way at a branch on a mask
+/// (`structure.rs` `helped`, `lower.rs` `quad_wide`), as on the console: on unless
+/// `VICTORY_QUAD_BRANCHES=0`, which keeps every lane on its own bit, as before (helper lanes
+/// could then leave their quad, and the derivatives and texture levels of the samples inside
+/// such a branch were undefined: alpha-cut and dithered edges). Part of the translation: the
+/// shader cache keys on it (`victory-gpu`'s does).
+pub fn quad_branches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_BRANCHES").is_none_or(|v| v != "0"))
+}
+
+/// Which of a translated program's group barriers wait for the whole
+/// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
+/// fence and lose the wait. A wait that some thread of the group never
+/// reaches is undefined on the host, and NVIDIA's wait is for every
+/// thread: the group stands until Windows resets the card. (The console's
+/// barrier is the wave's, whatever lanes are live, and a wave that ended
+/// is not waited for.) `VICTORY_GROUP_SYNC`:
+/// - unset or `2`: every barrier waits, as before.
+/// - `1`: the title's `s_barrier` waits only in a block every lane runs,
+///   in a program no lane can be cut out of at the iteration limit.
+/// - `0`: no barrier waits, neither the title's nor the ones the
+///   translation adds (wave64 programs in two host waves exchange through
+///   them, so such programs compute wrong values). For one run that tells
+///   whether a barrier is what stops the card: with it no run can stand in
+///   a barrier.
+///
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does).
+pub fn group_sync() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// `VICTORY_NAN_GUARD=1` (off by default): a float a pixel program exports to a colour target,
+/// or a store writes to a typed image or buffer, is clamped (`lower.rs` `nan_guard`). Part of
+/// the translation: the shader cache keys on it (`victory-gpu`'s does).
+pub fn nan_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_EARLY_DEPTH=1` (off by default): every pixel program that sets
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` without exporting depth, stencil or coverage tests
+/// depth before it runs (`emit`), not only the cell-window prepass. Part of the translation:
+/// the shader cache keys on it (`victory-gpu`'s does).
+pub fn early_depth_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -566,10 +630,13 @@ pub(crate) fn emit(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
+        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
-        // (approximate: a tile-wide result becomes two half-tile ones).
+        // (approximate: a tile-wide result becomes two half-tile ones);
+        // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
+        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -604,11 +671,12 @@ pub(crate) fn emit(
                 }
             }
         }
-        // Off unless asked for, for a console wave run as two host
+        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
+        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -617,7 +685,9 @@ pub(crate) fn emit(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                let deep = form(ir::without_skips(p, true));
+                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
+                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
@@ -628,8 +698,26 @@ pub(crate) fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
+                if wide_on {
+                    let bases = [
+                        deep.as_ref().map(|f| &f.0),
+                        forms[1].1.as_ref().map(|f| &f.0),
+                        forms[0].1.as_ref().map(|f| &f.0),
+                        Some(p),
+                    ];
+                    if let Some(base) = bases.into_iter().flatten().next() {
+                        let again = widen(c, native, base, why);
+                        report("wave-wide branches", &again);
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                    }
+                }
+                if strict {
+                    break;
+                }
             }
-            if exact_only {
+            if !local_on || exact_only {
                 continue;
             }
             for (name, f) in &forms {
@@ -664,7 +752,7 @@ pub(crate) fn emit(
                 }
             }
         }
-        if !exact_only {
+        if local_on && !exact_only && !strict {
             // Last: every mask and lane read per host wave.
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f {
@@ -691,7 +779,9 @@ pub(crate) fn emit(
     // lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
+            if native.stage == HwStage::Cs
+                && what == lower::LANE_MASK
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
@@ -863,7 +953,8 @@ fn emit_program(
     };
     // The cell-window prepass must test depth before the shader runs.
     // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
+    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program,
+    // unless `VICTORY_EARLY_DEPTH=1` takes every program that asks for it.
     const CELL_WINDOW_PREPASS: &str =
         "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
@@ -874,7 +965,7 @@ fn emit_program(
             if db_shader_control & DEPTH_BEFORE_SHADER != 0
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+        && (early_depth_on() || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,
@@ -1313,6 +1404,62 @@ mod tests {
         let sfi0 = host.part(FourCC::SFI0).unwrap().data;
         let features = u64::from_le_bytes(sfi0.try_into().unwrap());
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
+    }
+
+    /// A pixel program whose exports all run under one lane condition (a quad-wide branch
+    /// leaves them there): the exports before the last are not "conditional", for the last one
+    /// (`done`) discards the lanes the condition leaves out.
+    #[test]
+    fn exports_under_the_guard_of_a_later_done_export_are_not_conditional() {
+        let words = [
+            0x7E02_02F2u32, // v_mov_b32 v1, 1.0
+            0x7D84_0080,    // v_cmp_eq_u32 vcc_lo, 0, v0
+            0xBE80_3C6A,    // s_and_saveexec_b32 s0, vcc_lo
+            0xF800_100F,
+            0x0101_0101, // exp mrt0, v1, v1, v1, v1 vm
+            0xF800_101F,
+            0x0101_0101, // exp mrt1, v1, v1, v1, v1 vm
+            0xF800_182F,
+            0x0101_0101, // exp mrt2, v1, v1, v1, v1 done vm
+            0xBF81_0000,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 2,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+                formats: None,
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let targets: Vec<_> = (0..3)
+            .map(|row| SigElement {
+                name: "SV_Target".into(),
+                index: row,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            })
+            .collect();
+        let osg1 = container::signature(&targets, false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap();
     }
 
     /// A level query (`image_get_lod`) of a 2D array passes no array slice:

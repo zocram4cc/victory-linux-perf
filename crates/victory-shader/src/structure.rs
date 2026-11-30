@@ -859,7 +859,7 @@ pub(crate) fn structure_wide(
     program: &Program,
     wide: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
-    let helped = if wide.is_empty() {
+    let helped = if wide.is_empty() && crate::emit::quad_branches() {
         helped(program)?
     } else {
         HashSet::new()
@@ -4633,5 +4633,27 @@ mod tests {
         let cmp_lo = p.blocks[0].insts[0].write(Reg::S(2)).unwrap();
         let out_lo = p.blocks[0].insts[1].write(Reg::S(4)).unwrap();
         assert_ne!(s.masks.get(&out_lo), s.masks.get(&cmp_lo));
+    }
+
+    #[test]
+    fn a_branch_whose_block_helper_lanes_run_is_helped() {
+        // The helper lanes of a quad with a lane in vcc run the block the branch skips.
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE82_0A6A, // s_wqm_b64 s[2:3], vcc
+                0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+                0xBF86_0001, // s_cbranch_vccz -> s_endpgm
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let branch = p
+            .blocks
+            .iter()
+            .position(|b| matches!(b.exit, Exit::Branch { .. }))
+            .unwrap();
+        assert_eq!(helped(&p).unwrap(), HashSet::from([branch]));
     }
 }
