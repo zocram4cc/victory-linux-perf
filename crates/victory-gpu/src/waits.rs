@@ -5,6 +5,20 @@ pub(crate) const COMPUTE: u8 = 1;
 pub(crate) const DRAWS: u8 = 2;
 pub(crate) const SHADERS: u8 = COMPUTE | DRAWS;
 const UNNAMED: u8 = 4;
+/// A scope waited for wrote before it (or may have): the host barrier makes
+/// those writes visible. Without it every scope only read before, and the
+/// later accesses need only wait (a write after reads): no cache is flushed.
+const WRITE_BEFORE: u8 = 8;
+
+/// Whether a wait for scopes that only read before is a wait alone, without
+/// the caches' flush (`VICTORY_SMART_BARRIERS=1`; off by default). After the
+/// fork VIctory-xmem-cadyx (Xayia) 4c358a1a8: a write after reads needs the
+/// reads finished, nothing made visible; vkd3d-proton gives `NO_ACCESS` as
+/// `VK_ACCESS_2_NONE`, an execution dependency on the same stages.
+pub(crate) fn smart_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMART_BARRIERS").is_some_and(|v| v == "1"))
+}
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -31,7 +45,7 @@ struct Scope {
 pub(crate) struct Asked(u8);
 
 impl Asked {
-    pub(crate) const ALL: Asked = Asked(SHADERS | UNNAMED);
+    pub(crate) const ALL: Asked = Asked(SHADERS | UNNAMED | WRITE_BEFORE);
 
     pub(crate) unsafe fn of(count: u32, groups: *const u8) -> Asked {
         if groups.is_null() || count > MOST {
@@ -64,7 +78,7 @@ impl Asked {
     }
 
     pub(crate) fn from_word(word: u64) -> Asked {
-        Asked(word as u8 & (SHADERS | UNNAMED))
+        Asked(word as u8 & (SHADERS | UNNAMED | WRITE_BEFORE))
     }
 
     pub(crate) fn stages(self) -> u8 {
@@ -73,6 +87,11 @@ impl Asked {
 
     pub(crate) fn named(self) -> bool {
         self.0 & UNNAMED == 0
+    }
+
+    /// Whether a scope waited for wrote before it ([`WRITE_BEFORE`]).
+    pub(crate) fn writes(self) -> bool {
+        self.0 & WRITE_BEFORE != 0
     }
 }
 
@@ -98,7 +117,7 @@ fn waited(kind: u32, scope: Scope) -> u8 {
         }
     }
     if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
-        return SHADERS | UNNAMED;
+        return SHADERS | UNNAMED | WRITE_BEFORE;
     }
     let mut stages = 0;
     if scope.sync_before & (COMPUTING | SHADING) != 0 {
@@ -106,6 +125,9 @@ fn waited(kind: u32, scope: Scope) -> u8 {
     }
     if scope.sync_before & (DRAWING | SHADING) != 0 {
         stages |= DRAWS;
+    }
+    if stages != 0 && !reads(scope.access_before) {
+        stages |= WRITE_BEFORE;
     }
     stages
 }
@@ -132,6 +154,13 @@ pub(crate) fn precise() -> bool {
 
 #[cfg(windows)]
 pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
+    after_writes(stages, true)
+}
+
+/// [`after`], with the caches flushed only if a scope wrote before
+/// (`write_before`), else a wait alone ([`smart_barriers`]).
+#[cfg(windows)]
+pub(crate) fn after_writes(stages: u8, write_before: bool) -> D3D12_GLOBAL_BARRIER {
     let mut before = 0;
     if stages & COMPUTE != 0 {
         before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
@@ -139,11 +168,12 @@ pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
     if stages & DRAWS != 0 {
         before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
     }
+    let access = if write_before { D3D12_BARRIER_ACCESS_UNORDERED_ACCESS } else { D3D12_BARRIER_ACCESS_NO_ACCESS };
     D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(before),
         SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessBefore: access,
+        AccessAfter: access,
     }
 }
 
@@ -245,9 +275,32 @@ pub(crate) fn line(frames: f64) {
                 s.access_before,
                 s.sync_after,
                 s.access_after,
-                waited(*kind, *s)
+                waited(*kind, *s) & SHADERS
             )
         })
         .collect();
     tracing::info!("the title's barriers per frame, sync/access before>after=stages waited for: {}", top.join("; "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads before a write (WAR) wait for the stages and flush nothing; a
+    /// write before (RAW, WAW) and an unknown stage flush, as before.
+    #[test]
+    fn only_writes_before_flush() {
+        let scope = |sync_before, access_before, access_after| Scope { sync_before, sync_after: 0x1000, access_before, access_after };
+        let war = Asked(waited(BUFFER, scope(0x1000, 0x80, 0x10)));
+        assert_eq!((war.stages(), war.named(), war.writes()), (SHADERS, true, false));
+        assert!(!Asked::from_word(war.word()).writes());
+        for (before, after) in [(0x10, 0x80), (0x10, 0x10), (0, 0x10)] {
+            let asked = Asked(waited(BUFFER, scope(0x1000, before, after)));
+            assert_eq!((asked.stages(), asked.writes()), (SHADERS, true), "access {before:#x} > {after:#x}");
+            assert!(Asked::from_word(asked.word()).writes());
+        }
+        let unknown = Asked(waited(BUFFER, scope(0x4_0000, 0x80, 0x10)));
+        assert!(unknown.writes() && !unknown.named());
+        assert!(Asked::ALL.writes());
+    }
 }

@@ -30,6 +30,20 @@ mod halves;
 
 type Why = &'static str;
 
+/// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
+/// `ds_swizzle` quad reads with `2`. Off by default.
+pub fn quad_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2")
+    })
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -284,7 +298,7 @@ impl LowerIndex {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, false, false, false, None)
+    lower_with_exits(parts, false, false, false, false, false, false, None, None)
 }
 
 pub(super) fn lower_with_exits(
@@ -296,6 +310,7 @@ pub(super) fn lower_with_exits(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    loop_cap: Option<u32>,
 ) -> Result<Lowered, ShaderError> {
     lower_mode(
         parts,
@@ -307,6 +322,7 @@ pub(super) fn lower_with_exits(
         early_depth,
         loop_probe,
         fault_tag,
+        loop_cap,
     )
 }
 
@@ -337,7 +353,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false, false, false, None)
+    lower_mode(parts, counted, false, false, false, false, false, false, None, None)
 }
 
 fn lower_mode(
@@ -350,6 +366,7 @@ fn lower_mode(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    loop_cap: Option<u32>,
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);
     let mut bad = HashMap::new();
@@ -360,6 +377,7 @@ fn lower_mode(
         lower.loop_probe = loop_probe;
         lower.fault_tag = fault_tag;
         lower.sick = sick && lower.s.pixel;
+        lower.loop_cap = loop_cap;
         if early_depth {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
@@ -734,6 +752,8 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// This program's own limit (`loop_cap.rs`, `VICTORY_LOOP_CAPS`).
+    loop_cap: Option<u32>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2756,6 +2776,7 @@ impl<'a> Lower<'a> {
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
+            loop_cap: None,
         }
     }
 
@@ -7157,6 +7178,25 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// Read a pixel quad lane, returning zero if that lane did not run this block.
+    /// The second read of `x` XORed with a fixed marker tests whether the
+    /// neighbour held a value from this branch.
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
+    }
+
     /// `x` of the lane of this lane's quad that `lanes` names for each of
     /// the quad's four, by the host's quad operations. Only used in pixel
     /// shaders (no `partial_active`).
@@ -7381,7 +7421,11 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3]
                         .map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() {
+                    self.quad_read_guarded(x, lanes)
+                } else {
+                    self.quad_read(x, lanes)
+                }
             } else {
                 let x = match self.active_guard(guard) {
                     Some(g) => {
@@ -9884,8 +9928,14 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let off = self.s.m.i32(4 * first);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let a = self.at(h, a, 4 * n);
+            let start = self.s.m.bin(c, Bin::Add, addr, off);
+            // The console checks each dword against the record's size: a
+            // load that runs past its end still reads the dwords before
+            // the end (a whole-load clamp read them all as 0 and tore the
+            // faces, lobomfz/VIctory-xmem#18). The first dword places the
+            // load; the later ones read 0 when out of the record.
+            let a = self.at(h, start, 4);
+            let len = self.based.get(&h).and_then(|&(_, len)| len);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -9897,7 +9947,15 @@ impl<'a> Lower<'a> {
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                let mut x = self.as_int(x);
+                if let (Some(len), true) = (len, k > 0) {
+                    let reach = self.s.m.i32(4 * k + 3);
+                    let end = self.s.m.bin(c, Bin::Add, start, reach);
+                    let inside = self.s.m.cmp(c, pred::IULT, end, len);
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, inside, x, zero);
+                }
+                out.push(x);
             }
         }
         out
@@ -12221,9 +12279,6 @@ impl<'a> Lower<'a> {
         let Some(len) = len else {
             return at;
         };
-        if std::env::var_os("VICTORY_REC_BOUNDS").is_some_and(|v| v == "0") {
-            return at;
-        }
         let reach = self.s.m.i32(bytes.max(1) - 1);
         let end = self.s.m.bin(c, Bin::Add, off, reach);
         let inside = self.s.m.cmp(c, pred::IULT, end, len);
@@ -12890,7 +12945,7 @@ impl<'a> Lower<'a> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, safe_src)
         };
@@ -18441,6 +18496,11 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        if let Some(cap) = self.loop_cap
+            && super::loop_limit() == LOOP_LIMIT
+        {
+            return cap;
+        }
         match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,

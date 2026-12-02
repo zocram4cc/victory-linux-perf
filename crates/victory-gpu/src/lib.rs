@@ -55,6 +55,8 @@ mod waits;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod card_pool;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod port_cbv;

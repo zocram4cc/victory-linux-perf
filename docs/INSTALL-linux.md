@@ -168,7 +168,7 @@ After your first play session:
 ```
 
 - `shaders` translates the shaders in `shaders.rpf`. The README says to do this before the first play, to avoid stutter from shader compiles during play. The scripts don't say how long it takes. This is the long first run.
-- `./play.sh` runs `./run.sh play` with the recommended settings: Series S, the PC's FidelityFX upscaler (after `./setup.sh fsr4`, step 8), a 30 fps cap and a borderless window among them. `./play.sh --help` lists each with its reason, and the choices for a 1440p screen; `VAR=value` arguments override them (`./play.sh VICTORY_FRAME_INTERVAL_MS=0`).
+- `./play.sh` runs `./run.sh play` with the recommended settings: Series S rendering 1280x720, the PC's FidelityFX upscaler to 2560x1440 (FSR 4.1 after `./setup.sh fsr4`, step 8) and a borderless window among them. `./play.sh --help` lists each with its reason, and the other choices for a 1440p screen; `VAR=value` arguments override them (`./play.sh VICTORY_FRAME_INTERVAL_MS=33` for a 30 fps cap).
 - `./run.sh play` alone starts the game with the runtime's own defaults: `--console series-x`, or the value of `CONSOLE`. It first prints `Runtime: <path> | Binary: <exe>`. The path should be a Proton directory.
 - `warm` compiles the recorded host pipelines so later launches hitch less (README).
 - Settings on the command line override run.conf: `./run.sh play VICTORY_FSR_4K=performance`.
@@ -185,7 +185,7 @@ After your first play session:
 
 Use `balanced` or `quality` instead of `performance` if you prefer.
 
-`fsr4` downloads the FidelityFX 2.4.0 upscaler DLL and an AMD driver component. Both are checked against pinned hashes. It also needs `amdxc64.dll` from a Proton install. It looks in Steam's `steamapps/common`. To choose the Proton yourself, run `PROTON=<proton dir> ./setup.sh fsr4`. The launcher keeps frame generation off.
+`fsr4` downloads the FidelityFX 2.4.0 upscaler DLL and an AMD driver component. Both are checked against pinned hashes. It also needs `amdxc64.dll` from a Proton install. It looks in Steam's `steamapps/common`. To choose the Proton yourself, run `PROTON=<proton dir> ./setup.sh fsr4`. With it, `./run.sh` sets `FSR4_UPGRADE=1`, and FSR 4.1 serves the title on RDNA 2 and newer (`./play.sh` uses it). The launcher keeps frame generation off.
 
 ## 9. Proton or system Wine
 

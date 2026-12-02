@@ -2,13 +2,18 @@
 # play.sh: ./run.sh play with the settings measured best on Linux (AMD, Proton). ./play.sh --help explains them.
 root=$(dirname "$(readlink -f "$0")")
 settings=(
-  "CONSOLE=series-s|Series S: ~35 ms/frame, Series X ~50"
-  "VICTORY_FIDELITYFX_HOST=1|PC FidelityFX upscaler, not the console's"
+  "CONSOLE=series-s|Series S: about 47 ms median in the camera sweep below"
+  "VICTORY_OUTPUT=2560x1440|output size: the 1440p screen, upscaled by FidelityFX"
+  "VICTORY_FFX_SCALE=0.5|render 1280x720 (the size Series S's memory pools hold)"
+  "VICTORY_LEGACY_UI=1|menus laid out on the 4K stage and scaled to the output"
+  "VICTORY_FIDELITYFX_HOST=1|PC FidelityFX upscaler (FSR 4.1 after ./setup.sh fsr4)"
   "VICTORY_UNIFIED_VRAM_MB=10240|MiB of title memory in VRAM (ReBAR)"
-  "VICTORY_REC_BOUNDS=0|fixes faces in close-up cutscenes"
+  "VICTORY_PHYSICAL_TO_CARD=1|card-only physical pages in VRAM (-1.8 ms)"
   "VICTORY_EARLY_ALL=1|pipelines prepared at creation: fewer hitches"
-  "VICTORY_FRAME_INTERVAL_MS=33|30 fps cap, even pacing (0: uncapped)"
   "VICTORY_WINDOW=borderless|frameless, covers the primary screen"
+  "VICTORY_KBM_PC=1|mouse look: the mouse turns the camera as in a PC game"
+  "VICTORY_NATIVE_INPUT=0|run.sh's native keyboard and mouse mode off (mouse look needs it off)"
+  "VICTORY_ONE_PAD=1|keyboard, mouse and any pad act as one pad (run.sh: one device each)"
 )
 usage() {
   cat <<'EOF'
@@ -27,8 +32,9 @@ EOF
   for s in "${settings[@]}"; do printf '  %-31s %s\n' "${s%%|*}" "${s#*|}"; done
   cat <<'EOF'
 
-  VICTORY_FIDELITYFX_HOST needs ./setup.sh fsr4 once (FSR 3.1 before RDNA 4,
-  FSR 4.1 on RDNA 4); without it the console's upscaler runs translated.
+  VICTORY_FIDELITYFX_HOST needs ./setup.sh fsr4 once: FSR 4.1 then serves
+  the title on RDNA 2 and newer; without it the console's upscaler runs
+  translated.
   VICTORY_UNIFIED_VRAM_MB is sized for a 16 GB card; give less on smaller ones.
 
 On by default in the runtime; =0 turns each off:
@@ -38,21 +44,24 @@ On by default in the runtime; =0 turns each off:
 
 Playing on a 2560x1440 screen:
   ./play.sh
-      Series S output (1080p) scaled to the screen by the borderless
-      window: ~35 ms/frame, the softest picture.
-  ./play.sh CONSOLE=series-x VICTORY_OUTPUT=2560x1440 \
-            VICTORY_RENDER_SCALE=1.0 VICTORY_LEGACY_UI=1
-      Series X rendering 1440p, menus laid out for 4K and scaled down:
-      ~50 ms/frame, the sharpest picture. A lower render scale is hardly
-      faster: the card waits on memory, not on pixels.
-  Series S with VICTORY_OUTPUT=2560x1440 does not load yet (a title memory
-  pool sized for 1080p runs out).
+      Series S rendering 1280x720, FSR 4 Performance to 2560x1440: about
+      47 ms median while the camera turns through the open world, about
+      the same as Series S at 1080p scaled by the window, sharper.
+  ./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0
+      Series S at 1080p (render 1280x720), scaled to the screen by the window.
+  ./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=
+      Series X rendering 1706x960, its own upscaler to 1440p: about 60 ms
+      median in the same sweep, the most detail (VICTORY_RENDER_SCALE=1.0:
+      native 1440p, hardly slower; the frame waits on the title's processor
+      work and on memory, not on pixels).
+  Series S renders at most 1280x720 at 2560x1440: larger renders run a title
+  memory pool sized for Series S out at load.
 
-Frame times: RX 6900 XT, PCIe 3.0, Ryzen 7 5800X3D, open world.
+Frame times: RX 6900 XT, PCIe 3.0, Ryzen 7 5800X3D, open world, uncapped.
 
 Examples:
   ./play.sh                               play with the settings above
-  ./play.sh VICTORY_FRAME_INTERVAL_MS=0   uncapped
+  ./play.sh VICTORY_FRAME_INTERVAL_MS=33  30 fps cap, even pacing
   ./play.sh VICTORY_WINDOW=               framed window
 
 The first start after a new build or driver checks the shader translations

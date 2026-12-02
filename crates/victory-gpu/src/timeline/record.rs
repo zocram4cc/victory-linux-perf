@@ -352,7 +352,10 @@ pub(crate) fn title_thread() {
 
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own). The process's other
+/// threads not of ours (unnamed or not `victory-*`: the title's jobs, the
+/// system's) are looked at too, four of them a round in turn, so that what a
+/// job thread the present waits for does without a span of ours is seen.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -362,13 +365,23 @@ fn sample() {
     /// `GetThreadContext` wants a 16-byte aligned context.
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
+    /// Others looked at a round.
+    const OTHERS: usize = 4;
+    let me = thread();
+    let others: Vec<u32> = super::report::Threads::now()
+        .all
+        .iter()
+        .filter(|(id, (_, name, _))| **id != me && !name.starts_with("victory"))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut turn = 0;
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
     while on() {
-        for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
-            if id == 0 {
-                continue;
-            }
+        let titles: Vec<u32> = TITLES.iter().map(|p| p.load(Ordering::Relaxed)).filter(|&id| id != 0).collect();
+        let more: Vec<u32> =
+            (0..OTHERS.min(others.len())).map(|k| others[(turn + k) % others.len()]).filter(|id| !titles.contains(id)).collect();
+        turn += OTHERS;
+        for id in titles.iter().copied().chain(more) {
             let thread = match open.iter().find(|o| o.0 == id) {
                 Some(o) => o.1,
                 None => {
@@ -404,10 +417,11 @@ fn sample() {
                 if known { context.0.Rip as usize } else { 0 }
             };
             let t = ticks();
-            // What lies near the instruction may be a return address; where
-            // the instruction is the system's, all of it may tell something.
+            // What lies near the instruction may be a return address, and so
+            // may what lies near this code (ours, below a system call).
             let mut frames = [0usize; DEPTH];
-            let near = words.iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
+            let ours = sample as fn() as usize;
+            let near = words.iter().copied().filter(|w| *w != 0 && (w.abs_diff(at) < 0x1000_0000 || w.abs_diff(ours) < 0x1000_0000));
             for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }
@@ -489,6 +503,20 @@ pub(super) fn wanted() -> bool {
     asked().is_some()
 }
 
+/// `VICTORY_TIMELINE_LONG=<ms>[,<files>]`: from the first time asked on,
+/// windows of the frames asked are recorded one after another, and one is
+/// written only if a frame in it took `ms` or more (at most `files`, 5): the
+/// long frame with those around it. The others are dropped.
+fn long() -> Option<(f64, usize)> {
+    static LONG: OnceLock<Option<(f64, usize)>> = OnceLock::new();
+    *LONG.get_or_init(|| {
+        let text = std::env::var("VICTORY_TIMELINE_LONG").ok()?;
+        let mut parts = text.split(',');
+        let ms = parts.next()?.trim().parse().ok()?;
+        Some((ms, parts.next().and_then(|n| n.trim().parse().ok()).unwrap_or(5)))
+    })
+}
+
 /// Where the recording is.
 struct Stage {
     ready: bool,
@@ -498,6 +526,9 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// The last present of the window, and its longest frame ([`ticks`]).
+    last: u64,
+    longest: u64,
 }
 
 /// The title's present came back.
@@ -512,10 +543,17 @@ pub(crate) fn presented() {
         made: 0,
         writing: false,
         before: None,
+        last: 0,
+        longest: 0,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
-        return;
+    let after = match long() {
+        Some((_, files)) if stage.made < files => asked.after[0],
+        Some(_) => return,
+        None => match asked.after.get(stage.made) {
+            Some(&after) => after,
+            None => return,
+        },
     };
     if stage.writing || asked.started.elapsed().as_secs_f64() < after {
         return;
@@ -531,7 +569,12 @@ pub(crate) fn presented() {
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        (stage.last, stage.longest) = (ticks(), 0);
+        // Long-frame windows follow each other: said once.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if long().is_none() || !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(file = %asked.file.display(), frames = asked.frames, long = ?long(), "the timeline begins (VICTORY_TIMELINE)");
+        }
         begin();
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
@@ -539,21 +582,43 @@ pub(crate) fn presented() {
         frame();
         return;
     }
+    let t = ticks();
+    (stage.longest, stage.last) = (stage.longest.max(t - stage.last), t);
     frame();
     stage.frames += 1;
     if stage.frames < asked.frames {
         return;
     }
     stage.writing = true;
+    if let Some((ms, _)) = long()
+        && (stage.longest as f64) * 1000.0 / (frequency() as f64) < ms
+    {
+        drop(stage);
+        let drop_window = || {
+            discard();
+            crate::host::timeline_restart();
+            let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+            (stage.began, stage.frames, stage.writing, stage.before) = (false, 0, false, None);
+        };
+        if std::thread::Builder::new().name("victory-timeline".into()).spawn(drop_window).is_err() {
+            tracing::warn!("no thread to drop a timeline window");
+        }
+        return;
+    }
+    let longest_ms = stage.longest as f64 * 1000.0 / frequency() as f64;
     let before = stage.before.take().unwrap_or_default();
-    // Several recordings: a file each.
-    let file = match asked.after.len() {
-        1 => asked.file.clone(),
-        _ => {
+    // Several recordings: a file each (long frames: by the second they ended at).
+    let file = match (long(), asked.after.len()) {
+        (None, 1) => asked.file.clone(),
+        (when, _) => {
             let end = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
-            asked.file.with_extension(format!("{after:.0}.{end}"))
+            let at = if when.is_some() { asked.started.elapsed().as_secs_f64() } else { after };
+            asked.file.with_extension(format!("{at:.0}.{end}"))
         }
     };
+    if long().is_some() {
+        tracing::info!(file = %file.display(), longest_ms, "the timeline keeps a window with a long frame (VICTORY_TIMELINE_LONG)");
+    }
     drop(stage);
     let write = move || {
         let after = super::report::Threads::now();
@@ -602,6 +667,22 @@ pub(super) struct Data {
     pub(super) stacks: Vec<[usize; DEPTH]>,
     /// Events there was no room for.
     pub(super) lost: usize,
+}
+
+/// Recording ends, and what was recorded is dropped.
+pub(super) fn discard() {
+    ON.store(false, Ordering::SeqCst);
+    // Those about to write do.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let taken = NEXT.load(Ordering::SeqCst).min(EVENTS);
+    TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
+    let slots = SLOTS.load(Ordering::Acquire);
+    for at in 0..taken {
+        // SAFETY: within the buffer.
+        unsafe { (*slots.add(at)).written.store(false, Ordering::Release) };
+    }
+    NEXT.store(0, Ordering::SeqCst);
+    NEXT_STACK.store(0, Ordering::SeqCst);
 }
 
 /// Recording ends.

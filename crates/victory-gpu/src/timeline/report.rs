@@ -10,7 +10,7 @@ use super::record::{COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 #[derive(Default)]
 pub(super) struct Threads {
     /// By number: its processor cycles so far, its name, where it started.
-    all: HashMap<u32, (u64, String, usize)>,
+    pub(super) all: HashMap<u32, (u64, String, usize)>,
     /// The processor's clock and the performance counter then.
     cycles: u64,
     ticks: u64,

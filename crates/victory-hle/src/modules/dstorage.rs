@@ -150,11 +150,21 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, id: NEXT_FILE.fetch_add(1, Ordering::Relaxed) },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    // Only the walls trace reads these: kept only for it, so files opened
+    // over a session do not pile up (AnyXboxX #421); an address used again
+    // names the newer file.
+    if walls_trace() != 0 {
+        let mut files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files.retain(|f| f.0 != file as usize);
+        files.push((file as usize, kept));
+    }
     put(out, file)
 }
 
@@ -277,7 +287,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Never given to another file object ([`decoded`]'s keys).
+    id: u64,
 }
+
+/// The next [`File::id`].
+static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1393,6 +1408,178 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Decoded results of requests from files, kept to be copied again
+/// (`VICTORY_DSTORAGE_CACHE_MB`, megabytes; unset or 0: none, as before).
+/// From PastiiJay/klbf-lab ca67a9db (kroeeee-eeee's Linux fork). Turning the
+/// camera the title asked for about 5,900 decompressing requests a second
+/// (360 MB of output), 99.7 % of them the same as one asked before (same file,
+/// offset, sizes and options); author's measure, turning: frame median -6.9 %,
+/// slowest 10 % -10 %. Files are the title's own package and never change
+/// while it runs; requests from memory are not kept. Two generations: hits in
+/// the old one move to the new one, and when the new one holds half the
+/// budget the old one is dropped (roughly least recently used).
+mod decoded {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// File id, offset, source size, destination size, options.
+    pub(super) type Key = (u64, u64, u32, u32, u64);
+
+    #[derive(Default)]
+    pub(super) struct Cache {
+        young: HashMap<Key, Arc<[u8]>>,
+        old: HashMap<Key, Arc<[u8]>>,
+        young_bytes: usize,
+    }
+
+    impl Cache {
+        pub(super) fn get(&mut self, key: &Key, budget: usize) -> Option<Arc<[u8]>> {
+            if let Some(b) = self.young.get(key) {
+                return Some(b.clone());
+            }
+            let b = self.old.remove(key)?;
+            self.young_bytes += b.len();
+            self.young.insert(*key, b.clone());
+            self.roll(budget);
+            Some(b)
+        }
+
+        pub(super) fn put(&mut self, key: Key, bytes: &[u8], budget: usize) {
+            if self.young.contains_key(&key) {
+                return;
+            }
+            self.young_bytes += bytes.len();
+            self.young.insert(key, Arc::from(bytes));
+            self.roll(budget);
+        }
+
+        /// The new generation full: the old one goes.
+        fn roll(&mut self, budget: usize) {
+            if self.young_bytes >= budget / 2 {
+                self.old = std::mem::take(&mut self.young);
+                self.young_bytes = 0;
+            }
+        }
+    }
+
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    fn budget() -> usize {
+        static MB: OnceLock<usize> = OnceLock::new();
+        *MB.get_or_init(|| {
+            let mb = std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if mb != 0 {
+                tracing::info!(mb, "dstorage: decoded results kept (VICTORY_DSTORAGE_CACHE_MB)");
+            }
+            mb
+        }) << 20
+    }
+
+    /// The request's key, if its result may be kept (from a file,
+    /// decompressed, not too large).
+    pub(super) fn key(r: &super::Request) -> Option<Key> {
+        if budget() == 0 || r.options & super::MEMORY_SOURCE != 0 || r.options & (super::ZLIB | super::BCPACK) == 0 {
+            return None;
+        }
+        if r.destination_size as usize > budget() / 64 || r.source.is_null() {
+            return None;
+        }
+        // SAFETY: a file object we created; the title keeps it open while
+        // its requests run.
+        let id = unsafe { &*r.source.cast::<super::Instance<super::File>>() }.state.id;
+        Some((id, r.offset, r.source_size, r.destination_size, r.options))
+    }
+
+    pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
+        let b = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.get(key, budget());
+        if b.is_some() {
+            count(true);
+        }
+        b
+    }
+
+    pub(super) fn put(key: Key, bytes: &[u8]) {
+        count(false);
+        CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Cache::default).put(key, bytes, budget());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn two_generations_and_budget() {
+        let k = |n| (1, n, 10, 4, 1);
+        let mut c = Cache::default();
+        // Budget 16 bytes: the young generation rolls at 8.
+        c.put(k(0), &[1; 4], 16);
+        assert_eq!(&*c.get(&k(0), 16).unwrap(), &[1; 4]);
+        c.put(k(1), &[2; 4], 16); // 8 bytes: rolls, both now old
+        assert!(c.young.is_empty() && c.old.len() == 2);
+        // A hit in the old one moves it back to the young one.
+        assert_eq!(&*c.get(&k(1), 16).unwrap(), &[2; 4]);
+        assert!(c.young.contains_key(&k(1)) && !c.old.contains_key(&k(1)));
+        c.put(k(2), &[3; 4], 16); // rolls again: k(0), never hit, is gone
+        assert!(c.get(&k(0), 16).is_none());
+        assert!(c.get(&k(1), 16).is_some() && c.get(&k(2), 16).is_some());
+    }
+
+    /// Hits and decodes, a line every 10 s.
+    fn count(hit: bool) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        N[usize::from(hit)].fetch_add(1, Relaxed);
+        if let Ok(mut last) = LAST.try_lock() {
+            let since = *last.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed().as_secs() >= 10 {
+                let s = since.elapsed().as_secs_f64();
+                *last = Some(std::time::Instant::now());
+                let (miss, hit) = (N[0].swap(0, Relaxed), N[1].swap(0, Relaxed));
+                tracing::info!(
+                    "dstorage decoded results kept (VICTORY_DSTORAGE_CACHE_MB): {:.0} copied from them a second, {:.0} decoded",
+                    hit as f64 / s,
+                    miss as f64 / s
+                );
+            }
+        }
+    }
+
+    /// `VICTORY_DSTORAGE_REPEATS=1`: of the requests asked before, how long
+    /// ago and whether to the same destination, a line every 10 s.
+    pub(super) fn repeats(key: &Key, to: usize) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_REPEATS").is_some_and(|v| v == "1")) {
+            return;
+        }
+        // New, repeated; of the repeated: same destination, then by age
+        // under 100 ms, 1 s, 10 s, more.
+        static N: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+        static SEEN: Mutex<Option<HashMap<Key, (std::time::Instant, usize)>>> = Mutex::new(None);
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let now = std::time::Instant::now();
+        let was = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(*key, (now, to));
+        match was {
+            None => N[0].fetch_add(1, Relaxed),
+            Some((at, before)) => {
+                N[1].fetch_add(1, Relaxed);
+                N[2].fetch_add(u64::from(before == to), Relaxed);
+                let ms = now.duration_since(at).as_millis();
+                N[3 + usize::from(ms >= 100) + usize::from(ms >= 1000) + usize::from(ms >= 10_000)].fetch_add(1, Relaxed)
+            }
+        };
+        if let Ok(mut last) = LAST.try_lock()
+            && last.get_or_insert(now).elapsed().as_secs() >= 10
+        {
+            *last = Some(now);
+            let n: Vec<u64> = N.iter().map(|c| c.swap(0, Relaxed)).collect();
+            tracing::info!(
+                "dstorage repeats (VICTORY_DSTORAGE_REPEATS): {} new, {} asked before ({} to the same destination); \
+                 since the last time asked: {} under 100 ms, {} under 1 s, {} under 10 s, {} more",
+                n[0], n[1], n[2], n[3], n[4], n[5], n[6]
+            );
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1426,6 +1613,28 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // Decoded before: copied from the cache, nothing read or decoded.
+    let key = decoded::key(request);
+    if let Some(key) = &key {
+        // With PAGE_DESTINATION, the first page of its list stands for where it goes.
+        let to = if options & PAGE_DESTINATION != 0 {
+            // SAFETY: the title's list of page numbers holds one at least.
+            unsafe { *request.destination.cast::<usize>() }
+        } else {
+            request.destination as usize
+        };
+        decoded::repeats(key, to);
+    }
+    if let Some(key) = key
+        && let Some(bytes) = decoded::get(&key)
+        && bytes.len() == size
+    {
+        return into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying from the cache"));
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1437,11 +1646,19 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if let Some(key) = key
+            && n == size
+        {
+            decoded::put(key, out);
+        }
+        Ok(n)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),

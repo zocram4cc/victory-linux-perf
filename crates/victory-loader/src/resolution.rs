@@ -79,9 +79,11 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
 }
 
 /// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
+/// S; empty: unset). 0.5 at 2560x1440 output renders 1280x720, which the
+/// title's Series S pools hold (runs s1440-fsr4, s1440-free-a/b); larger
+/// renders at 2560x1440 ran a pool out at load.
 pub fn asked_ffx_scale() -> Option<f32> {
-    let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
+    let spec = std::env::var("VICTORY_FFX_SCALE").ok().filter(|s| !s.trim().is_empty())?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
         eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");
@@ -357,6 +359,21 @@ pub const WATCHDOG: Site = Site {
     bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d], // mov dword [0], 4D8BD421h
 };
 
+/// The title's heartbeat watchdog, a thread of its own (started through
+/// the thread trampoline +0x2215ea0): it walks 64 tables of heartbeats
+/// (+0x6844a20, 0x48 bytes each), and when one is older than its limit and
+/// a setting allows it (hash 0x89aee1d6), it calls an optional hook and
+/// faults on purpose with a store to address 0 at +0x2215c35. A stall of the
+/// title's past that limit (the menus, while its window lost and took back
+/// the focus every five seconds, run sw-ctl) ended the run there. With the
+/// store gone the watchdog's loop goes on (`VICTORY_TITLE_WATCHDOG=1`: the
+/// title's store kept).
+pub const HEARTBEAT: Site = Site {
+    at: 0x2215c35,
+    what: "the title's heartbeat watchdog's store to address 0",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // mov dword [0], 0
+};
+
 /// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
 pub const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
 
@@ -449,6 +466,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if !title_watchdog_kept() {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
+        asked.push((&HEARTBEAT, WATCHDOG_CODE.to_vec(), "goes on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.

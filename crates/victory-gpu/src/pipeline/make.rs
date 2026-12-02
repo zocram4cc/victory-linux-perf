@@ -127,8 +127,9 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed on
 /// (`warm-bad.txt` beside the pipeline library, one key to a line, then
-/// anything; `#` begins a comment), loaded on first use. `VICTORY_WARM_BAD=0`
-/// leaves the file unread.
+/// anything; `#` begins a comment; a line whose end was not the compiler's is
+/// passed over, see [`super::known::bad_line_key`]), loaded on first use.
+/// `VICTORY_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
 fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
@@ -142,8 +143,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
             .unwrap_or_default();
         listed
             .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next())
+            .filter_map(super::known::bad_line_key)
             .map(str::to_owned)
             .collect()
     });
@@ -557,7 +557,12 @@ fn wait(p: &Pending, frame: u64) {
         let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
         let waited = waited.get_or_insert(Waited { frame, spent: Duration::ZERO, waiting: 0, since: started });
         waited.count(started);
-        if waited.frame != frame {
+        // A thread that read an older frame number gets nothing, rather
+        // than resetting the newer frame's budget to spend again.
+        if frame < waited.frame {
+            return;
+        }
+        if frame > waited.frame {
             waited.frame = frame;
             waited.spent = Duration::ZERO;
         }

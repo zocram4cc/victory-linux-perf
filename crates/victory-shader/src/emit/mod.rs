@@ -106,6 +106,7 @@ mod rect;
 mod sampler;
 mod shader;
 pub mod shadow_mask;
+pub mod loop_cap;
 pub mod sick;
 #[cfg(all(test, windows))]
 mod size_tests;
@@ -128,7 +129,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::{
     DEAD_MARK, DEAD_MARKS, d1_loose, host_settings, null_view, partial_image_stores,
-    raw_typed_loads, set_host_max_wave, set_host_rdna, set_thread_max_wave, view_identity,
+    quad_guard_on, raw_typed_loads, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    view_identity,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -874,6 +876,13 @@ fn widen(
     }
 }
 
+/// The Series X cell-window prepass (its program's BLAKE3): it must test
+/// depth before it runs, as its console control asks, or the pane shows
+/// across the character's hair from inside the cell. From VIctory-xmem PR #13
+/// (OliWoly), after VI-BR-PORT ed21d00d; for this program alone, whatever
+/// `VICTORY_EARLY_DEPTH` says.
+const CELL_WINDOW_PREPASS: &str = "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -985,6 +994,7 @@ fn emit_program(
         early_depth,
         loop_probe::applies_to(c.bytes),
         loop_probe::tag_of(c.bytes),
+        loop_cap::cap_for(c.bytes),
     )?;
     let wave_size = l.wave_size;
     let shader = HostShader {

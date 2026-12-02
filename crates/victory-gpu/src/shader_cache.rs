@@ -124,10 +124,7 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
-            // Records' bounds on reads through a record (`lower.rs`'s
-            // `at`): without it here a run with `VICTORY_REC_BOUNDS=0` was
-            // served the translations cached with the bounds.
-            "VICTORY_REC_BOUNDS",
+            "VICTORY_QUAD_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -274,6 +271,9 @@ fn shader_input(build: &[u8;32], container: &[u8]) -> Vec<u8> {
     }
     if victory_shader::emit::ray_probe::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::ray_probe::REVISION, build);
+    }
+    if let Some(rev) = victory_shader::emit::loop_cap::revision(container) {
+        key = blake3::derive_key(&rev, build);
     }
     [&key[..], container].concat()
 }

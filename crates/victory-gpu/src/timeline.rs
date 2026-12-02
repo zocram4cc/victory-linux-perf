@@ -4,7 +4,10 @@
 //! `VICTORY_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of
 //! the times (each in a file of its own, the second in its name): a Chrome trace (JSON, for
 //! `chrome://tracing` or Perfetto) and beside it a text summary (`.txt`)
-//! with the chain of work and waits each frame's present came out of.
+//! with the chain of work and waits each frame's present came out of. With
+//! `VICTORY_TIMELINE_LONG=<ms>[,<files>]` windows of `<frames>` follow each
+//! other from the first time on, and only those holding a frame of `<ms>` or
+//! more are written (at most `<files>`, 5; the second they ended at in the name).
 //!
 //! What is recorded while it runs, by every thread:
 //! - spans of ours ([`span`]): the title's calls, the submitting thread's
