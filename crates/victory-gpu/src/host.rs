@@ -4144,6 +4144,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod remap_noise;
 mod card_steps;
 mod write_pages;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -6376,6 +6377,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            remap_noise::before_sending(&self.device, &self.queue);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
