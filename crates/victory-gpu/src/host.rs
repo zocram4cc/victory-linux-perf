@@ -7512,11 +7512,21 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // Diagnostics: a long recording is logged with what of it the thread
+        // ran (user and kernel time) and what it stood for.
+        #[cfg(feature = "diagnostics")]
+        let (began, ran_before) = (crate::clock::Instant::now(), crate::copystat::thread_times());
+        #[cfg(feature = "diagnostics")]
+        let mut parts = [std::time::Duration::ZERO; 3];
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                {
+                    parts[0] = began.elapsed();
+                }
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7527,8 +7537,16 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 crate::memory::card::record(self,list,&arena);
+                #[cfg(feature = "diagnostics")]
+                {
+                    parts[1] = began.elapsed();
+                }
                 for (upload, (_, levels)) in uploads {
                     upload.record(self, list, *levels);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    parts[2] = began.elapsed();
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -7538,6 +7556,22 @@ impl HostList {
         };
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        #[cfg(feature = "diagnostics")]
+        if began.elapsed().as_micros() >= 3000 {
+            let (user, kernel) = crate::copystat::thread_times();
+            tracing::info!(
+                wall_us = began.elapsed().as_micros() as u64,
+                user_us = user - ran_before.0,
+                kernel_us = kernel - ran_before.1,
+                reset_us = parts[0].as_micros() as u64,
+                before_uploads_us = (parts[1] - parts[0]).as_micros() as u64,
+                uploads_us = (parts[2] - parts[1]).as_micros() as u64,
+                uploads = uploads.len(),
+                levels = uploads.iter().map(|u| u.1.1.count_ones()).sum::<u32>(),
+                barriers = barriers.len() + to_copy.len(),
+                "a long prelude"
+            );
         }
         list.cast().ok()
     }
