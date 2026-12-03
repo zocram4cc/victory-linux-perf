@@ -331,8 +331,9 @@ pub(crate) fn polled(at: usize, value: u64) {
     });
 }
 
-/// Threads of the title's that submit or present.
-static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Threads of the title's that submit or present, and our thread that
+/// submits (what it does between its spans is sampled as theirs is).
+static TITLES: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]
