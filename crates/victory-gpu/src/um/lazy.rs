@@ -117,6 +117,74 @@ static HELD_AT_BIND: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 #[cfg(feature = "diagnostics")]
 static LAST: [AtomicU64; PAGES] = [const { AtomicU64::new(0) }; PAGES];
 
+/// Diagnostics: what the title's mappings are made of, for the question
+/// whether an address could keep memory of its own and a mapping copy the
+/// page there (`docs/page-table-holds.md`): by pool, by the GiB of the
+/// title's space they land in, by how many other addresses hold the same
+/// page at that moment, and whether the page is all zeros (sampled).
+#[cfg(feature = "diagnostics")]
+mod census {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub(super) struct Census {
+        live: HashMap<(u32, u64), u32>,
+        pools: BTreeMap<u32, u64>,
+        gib: BTreeMap<usize, u64>,
+        elsewhere: [u64; 3],
+        zero: u64,
+    }
+
+    static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
+
+    /// Page `index` of pool `id` is mapped at `at`; `zero`: its sampled words are.
+    pub(super) fn bound(id: u32, index: u64, at: usize, zero: bool) {
+        let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let c = guard.get_or_insert_with(Census::default);
+        let live = c.live.entry((id, index)).or_default();
+        c.elsewhere[(*live as usize).min(2)] += 1;
+        *live += 1;
+        *c.pools.entry(id).or_default() += 1;
+        *c.gib.entry(at >> 30).or_default() += 1;
+        c.zero += u64::from(zero);
+    }
+
+    pub(super) fn unbound(id: u32, index: u64) {
+        let mut guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = guard.as_mut().and_then(|c| c.live.get_mut(&(id, index))) {
+            *live = live.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn line() -> String {
+        let guard = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = guard.as_ref() else {
+            return String::new();
+        };
+        let mut gib: Vec<(usize, u64)> = c.gib.iter().map(|(&g, &n)| (g, n)).collect();
+        gib.sort_by_key(|g| std::cmp::Reverse(g.1));
+        gib.truncate(16);
+        let twice = c.live.values().filter(|&&n| n >= 2).count();
+        format!(
+            "; mappings since the start by pool {:?}, by GiB of the title's space {:?}, of pages mapped nowhere else {} / at one other address {} / at more {}, all zeros {}; pages mapped twice or more now {}",
+            c.pools, gib, c.elsewhere[0], c.elsewhere[1], c.elsewhere[2], c.zero, twice
+        )
+    }
+}
+
+/// Whether page `index` of pool `id` reads zero at 64 places.
+#[cfg(feature = "diagnostics")]
+fn sampled_zero(id: u32, index: u64) -> bool {
+    let window = WINDOWS[id as usize].load(Ordering::Relaxed);
+    if window == 0 || (index + 1) * K64 as u64 > SIZES[id as usize].load(Ordering::Relaxed) {
+        return false;
+    }
+    let page = window + index as usize * K64;
+    // SAFETY: within the pool's window, which stays mapped while the pool lives.
+    (0..64).all(|i| unsafe { ((page + i * 1024 + 8 * (i % 100)) as *const u64).read_volatile() } == 0)
+}
+
 /// The class of [`held`] for a page with entry `now`, last unbound as
 /// `last`, that is mapped as page `index` of pool `id`.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -668,6 +736,16 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             #[cfg(feature = "diagnostics")]
             HELD_AT_BIND[held_as(e, LAST[first + k + i].load(Ordering::Relaxed), id, (from >> 16) + i as u64)]
                 .fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                if e & BOUND != 0 {
+                    census::unbound((e >> POOL) as u32 & 0xffff, e >> INDEX);
+                }
+                if shown {
+                    let index = (from >> 16) + i as u64;
+                    census::bound(id, index, base + i * K64, sampled_zero(id, index));
+                }
+            }
             let page_at = base + i * K64;
             if touched {
                 let mut old = 0;
@@ -741,6 +819,8 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         if e & BOUND != 0 {
             #[cfg(feature = "diagnostics")]
             LAST[first + k].store(e & (BOUND | REAL) | e >> POOL << POOL, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            census::unbound((e >> POOL) as u32 & 0xffff, e >> INDEX);
             uncount(NOW_BOUND);
             count(UNBINDS, 1);
         }
@@ -1044,7 +1124,18 @@ pub(super) fn line() -> Option<String> {
         format!(
             "{card}; of the mappings since the start, by what the page held (not yet at the title's address + at it): the same page still mapped {}+{}, another page {}+{}, the same page as before its unmapping {}+{}, nothing known {}",
             h[held::SAME], h[held::SAME_REAL], h[held::OTHER], h[held::OTHER_REAL], h[held::BACK], h[held::BACK_REAL], h[held::FRESH]
-        )
+        ) + &census::line()
+            + &{
+                // Pages a binding asked the card to read, by GiB.
+                let mut asked = std::collections::BTreeMap::<usize, u32>::new();
+                for (word, bits) in WANT.iter().enumerate() {
+                    let n = bits.load(Ordering::Relaxed).count_ones();
+                    if n != 0 {
+                        *asked.entry(word * 64 >> 14).or_default() += n;
+                    }
+                }
+                format!("; pages bindings asked the card to read, by GiB {asked:?}")
+            }
     };
     Some(format!(
         "lazy pages: {} mapped in the table, {} of them at the title's address{card}; since the start {} mappings and {} unmappings, {} pages touched by the title, {} by us, {} beside those, {} for the kernel ({} failed); {} MiB read and {} MiB written through pool windows, {} copies stopped at an unmapped page; {} MiB of windows touched ahead; touched from:{from}",
