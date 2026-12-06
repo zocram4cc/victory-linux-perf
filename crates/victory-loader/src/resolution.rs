@@ -383,14 +383,18 @@ pub const WATCHDOG: Site = Site {
 /// a setting allows it (hash 0x89aee1d6), it calls an optional hook and
 /// faults on purpose with a store to address 0 at +0x2215c35. A stall of the
 /// title's past that limit (the menus, while its window lost and took back
-/// the focus every five seconds, run sw-ctl) ended the run there. With the
-/// store gone the watchdog's loop goes on (`VICTORY_TITLE_WATCHDOG=1`: the
-/// title's store kept).
+/// the focus every five seconds, run sw-ctl) ended the run there. The store is
+/// followed by an `int3` (+0x2215c40), which stopped runs pt-off-a and
+/// mech-spaced0 when only the store was gone; both go, so the watchdog's loop
+/// goes on (`VICTORY_TITLE_WATCHDOG=1`: the title's store and `int3` kept).
 pub const HEARTBEAT: Site = Site {
     at: 0x2215c35,
-    what: "the title's heartbeat watchdog's store to address 0",
-    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // mov dword [0], 0
+    what: "the title's heartbeat watchdog's store to address 0 and int3",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xcc], // mov dword [0], 0 ; int3
 };
+
+/// What goes at [`HEARTBEAT`]: [`WATCHDOG_CODE`] and a one-byte `nop`.
+pub const HEARTBEAT_CODE: [u8; 12] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90, 0x90];
 
 /// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
 pub const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
@@ -484,7 +488,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if !title_watchdog_kept() {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
-        asked.push((&HEARTBEAT, WATCHDOG_CODE.to_vec(), "goes on".to_owned()));
+        asked.push((&HEARTBEAT, HEARTBEAT_CODE.to_vec(), "goes on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
