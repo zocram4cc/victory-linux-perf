@@ -45,7 +45,10 @@ pub(crate) fn cpu_pointer(at: u64, len: u64, site: &'static str) {
     let end = at.saturating_add(len.max(1)).min(SPACE.1 as u64) as usize;
     let affected: Vec<_> = state.cpu_spans.range(..end).filter(|(b,n)| b.saturating_add(**n) > at as usize).map(|(&b,&n)| (b,n)).collect();
     for (base, bytes) in affected {
-        if state.spans.insert(base, bytes).is_none() { recover(&state, base, bytes); }
+        if state.spans.insert(base, bytes).is_none() {
+            recover(&state, base, bytes);
+            super::lazy::spans_changed(base, bytes);
+        }
         let (start, stop) = ((at as usize).max(base), end.min(base + bytes));
         for chunk in (start - SPACE.0) / STRIDE..=(stop - 1 - SPACE.0) / STRIDE {
             if mirror(&mut state, chunk).is_none() {

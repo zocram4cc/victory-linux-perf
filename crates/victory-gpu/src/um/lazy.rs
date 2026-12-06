@@ -72,6 +72,12 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicBool = AtomicBool::new(false);
 static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+/// Bumped by [`spans_changed`] after the title's stretches change, so a
+/// [`want_onward`] that read [`super::reach`] before the change never keeps its
+/// `ONWARD` bit (from the RDNA3 fork's 7cc5d03).
+static SPAN_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// How far [`want_onward`] reads on from an address.
+const ONWARD_MOST: usize = 1 << 30;
 
 const BINDS: usize = 0;
 const UNBINDS: usize = 1;
@@ -336,18 +342,44 @@ pub(crate) fn want(at: usize, len: usize) {
 
 /// [`want`] for an address the card is to read on from, as far as the title's
 /// addresses go in one piece ([`super::reach`], at most 1 GiB): once for each
-/// page asked from.
+/// 64 KiB page asked from. The page is remembered only when the reach was
+/// known (a stretch not registered yet reaches nowhere) and no stretch changed
+/// meanwhile ([`spans_changed`]); its reach is taken from the page's end, so a
+/// later address in the same page cannot stop short of it.
 pub(crate) fn want_onward(at: usize) {
     if !live() || at >= SPACE.1 {
         return;
     }
     let (word, bit) = ((at >> 16) / 64, 1u64 << ((at >> 16) % 64));
-    if ONWARD[word].load(Ordering::Relaxed) & bit != 0 {
+    if ONWARD[word].load(Ordering::Acquire) & bit != 0 {
         return;
     }
-    let end = (super::reach(at as u64) as usize).min(at.saturating_add(1 << 30));
+    let epoch = SPAN_EPOCH.load(Ordering::SeqCst);
+    let reached = super::reach(at as u64) as usize;
+    let page_end = (at & !(K64 - 1)).saturating_add(K64);
+    let end = reached.min(page_end.saturating_add(ONWARD_MOST));
     want(at, end.saturating_sub(at).max(CELL - at % CELL));
-    ONWARD[word].fetch_or(bit, Ordering::Release);
+    if reached > at && SPAN_EPOCH.load(Ordering::SeqCst) == epoch {
+        ONWARD[word].fetch_or(bit, Ordering::SeqCst);
+        if SPAN_EPOCH.load(Ordering::SeqCst) != epoch {
+            ONWARD[word].fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
+}
+
+/// After the title's stretches (or the addresses kept out of them) changed
+/// over `[at, at + len)`: forgets the `ONWARD` pages whose reach could cross
+/// it, so the next [`want_onward`] from them reads on as far as they now go.
+pub(crate) fn spans_changed(at: usize, len: usize) {
+    SPAN_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let start = at.min(SPACE.1).saturating_sub(ONWARD_MOST + K64);
+    let end = at.saturating_add(len).min(SPACE.1);
+    if start >= end {
+        return;
+    }
+    for word in (start >> 16) / 64..=((end - 1) >> 16) / 64 {
+        ONWARD[word].store(0, Ordering::SeqCst);
+    }
 }
 
 fn marked(at: usize) -> bool {

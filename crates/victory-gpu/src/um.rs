@@ -963,6 +963,7 @@ pub fn span(at: usize, len: usize) {
     state.spans.insert(at, len);
     recover(&state, at, len);
     drop(state);
+    lazy::spans_changed(at, len);
     tracing::debug!(at = format_args!("{at:#x}"), kb = len >> 10, "unified memory: a stretch of title addresses");
 }
 
@@ -981,6 +982,7 @@ pub fn span_gone(at: usize) {
         gone = gone.max(len);
     }
     drop(state);
+    lazy::spans_changed(at, gone);
     lazy::released(at, gone);
 }
 
@@ -1083,6 +1085,8 @@ pub fn foreign(at: usize, len: usize) {
     foreign_gone_in(&mut state, at, len);
     state.foreign.insert(at, len);
     recover(&state, at, len);
+    drop(state);
+    lazy::spans_changed(at, len);
 }
 
 pub fn foreign_gone(at: usize, len: usize) {
@@ -1092,6 +1096,8 @@ pub fn foreign_gone(at: usize, len: usize) {
     let mut state = um.state();
     foreign_gone_in(&mut state, at, len);
     recover(&state, at, len);
+    drop(state);
+    lazy::spans_changed(at, len);
 }
 
 fn foreign_gone_in(state: &mut State, at: usize, len: usize) {
