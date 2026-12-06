@@ -128,6 +128,7 @@ fn build() -> [u8; 32] {
             "VICTORY_GLASS_DITHER_OFF",
             "VICTORY_GLASS_DIRT_OPACITY",
             "VICTORY_KILL_CONTINUE",
+            "VICTORY_HEAP_NONUNIFORM",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -224,6 +224,60 @@ pub fn set_raw_views(first: u32) {
     RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Programs whose view heap indices are all marked non-uniform (`NonUniformResourceIndex`), by
+/// the 16 hex digits of their hash the log names them by. In 3e28ebd6128bd351 (compute) the
+/// translation joins a console scalar, the index, behind lane-varying branches without the
+/// mark, so lanes of one wave may name different slots: on RDNA 2 the wave then reads a slot
+/// of another kind, a page fault outside every resource (larp-amd's first-cutscene and damage
+/// crash; from larp 7853c6b's `LARP_HEAP_NONUNIFORM`). `VICTORY_HEAP_NONUNIFORM`: unset or
+/// `default` that list; `off`/`0`/`none` none; or hashes separated by commas, which replace it
+/// (`default` among them adds it). Part of the shader cache's key.
+pub fn heap_nonuniform_programs() -> &'static [u64] {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_heap_nonuniform(&std::env::var("VICTORY_HEAP_NONUNIFORM").unwrap_or_default()))
+}
+
+const HEAP_NONUNIFORM_DEFAULT: [u64; 1] = [0x3e28_ebd6_128b_d351];
+
+fn parse_heap_nonuniform(value: &str) -> Vec<u64> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "default" => HEAP_NONUNIFORM_DEFAULT.to_vec(),
+        "off" | "0" | "none" => Vec::new(),
+        list => list
+            .split(',')
+            .map(str::trim)
+            .flat_map(|t| match t {
+                "default" => HEAP_NONUNIFORM_DEFAULT.to_vec(),
+                t => u64::from_str_radix(t.strip_prefix("0x").unwrap_or(t), 16).ok().into_iter().collect(),
+            })
+            .collect(),
+    }
+}
+
+thread_local! {
+    /// Whether the program being translated on this thread is one of [`heap_nonuniform_programs`].
+    static HEAP_NONUNIFORM_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes for [`Shader::heap_handle_at`] whether `container`'s program is one of
+/// [`heap_nonuniform_programs`] (its hash as `victory-gpu` names it: blake3, the first 8 bytes).
+pub(super) fn note_heap_nonuniform(container: &[u8]) {
+    let hash = blake3::hash(container);
+    let id = u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"));
+    HEAP_NONUNIFORM_HERE.set(heap_nonuniform_programs().contains(&id));
+}
+
+#[cfg(test)]
+#[test]
+fn heap_nonuniform_lists() {
+    let (a, b) = (0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0);
+    assert_eq!(parse_heap_nonuniform(""), vec![a]);
+    assert_eq!(parse_heap_nonuniform(" Default "), vec![a]);
+    assert!(parse_heap_nonuniform("off").is_empty() && parse_heap_nonuniform("none").is_empty());
+    assert_eq!(parse_heap_nonuniform("3e7c51f5a390d0f0"), vec![b]);
+    assert_eq!(parse_heap_nonuniform("default, 0x3E7C51F5A390D0F0"), vec![a, b]);
+}
+
 #[cfg(test)]
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
@@ -569,6 +623,7 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        let nonuniform = nonuniform || (!sampler && HEAP_NONUNIFORM_HERE.get());
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
