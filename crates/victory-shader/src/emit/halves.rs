@@ -60,11 +60,8 @@ impl<'a> Lower<'a> {
         else {
             return false;
         };
-        let name = inst.name();
-        let count = match name
-            .strip_prefix("buffer_load_format_")
-            .or(name.strip_prefix("tbuffer_load_format_"))
-        {
+        // (`tbuffer_load_format_*` stays out: from the RDNA3 fork's 49fa1c3)
+        let count = match inst.name().strip_prefix("buffer_load_format_") {
             Some("x") => 1,
             Some("xy") => 2,
             Some("xyz") => 3,
