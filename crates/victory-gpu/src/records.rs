@@ -582,23 +582,32 @@ pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
     if let Some(c) = canon()
         && let Some(cell) = heap.named.get(index as usize)
     {
-        told_at(c, cell, handle);
+        let (moved, stood) = told_at(c, cell, handle);
+        if moved != 0 {
+            STATS[MOVED].fetch_add(moved, Relaxed);
+        }
+        if stood != 0 {
+            STATS[STOOD].fetch_add(stood, Relaxed);
+        }
     }
 }
 
-fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
+/// What the cell `cell` names for the record at `handle`; how many cells moved
+/// (0 or 1) and of those how many showed a stand-in, for the caller to count.
+fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
     let words = read(handle);
     let viewed = viewed(&words);
     if !viewed && cell.load(Relaxed) == 0 {
-        return;
+        return (0, 0);
     }
     let mut slot = 0;
     if viewed {
         let key = key_of(words[1], words[2]);
         slot = resolve(c, handle, &words);
         if slot == cell.load(Relaxed) {
-            c.touch(slot);
-            return;
+            // (the cell holds the slot: `reclaim` passes over a held slot
+            // whatever its age, so there is nothing to touch; xmem #509)
+            return (0, 0);
         }
         let mut tries = 0;
         while slot != 0 && !c.hold(slot, key) {
@@ -611,16 +620,14 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         }
     }
     let old = cell.swap(slot, AcqRel);
-    STATS[MOVED].fetch_add(1, Relaxed);
     if old != 0 {
         c.release(old);
     }
     if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
         c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
     }
-    if slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old) {
-        STATS[STOOD].fetch_add(1, Relaxed);
-    }
+    let stood = slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old);
+    (1, u64::from(stood))
 }
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
@@ -693,12 +700,21 @@ pub(crate) fn round(required: bool) {
         const A_JOB: usize = 64;
         let cells: &[AtomicU32] = &heap.named;
         crate::land::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
+            let (mut moved, mut stood) = (0u64, 0u64);
             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
                 for index in first..(first + len).min(count) {
                     if let Some(cell) = cells.get(index as usize) {
-                        told_at(c, cell, start + u64::from(index) * 32);
+                        let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
+                        moved += m;
+                        stood += s;
                     }
                 }
+            }
+            if moved != 0 {
+                STATS[MOVED].fetch_add(moved, Relaxed);
+            }
+            if stood != 0 {
+                STATS[STOOD].fetch_add(stood, Relaxed);
             }
         });
     });
